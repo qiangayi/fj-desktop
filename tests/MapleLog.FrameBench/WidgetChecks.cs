@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using System.IO;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using MapleLog.Desktop.Widget;
 using Microsoft.Web.WebView2.Core;
 
@@ -48,7 +51,7 @@ internal static class WidgetChecks
         }
     }
 
-    public static async Task Run(CoreWebView2 core)
+    public static async Task Run(CoreWebView2 core, string? previewFile)
     {
         var probe = new WidgetDataProbe(core, Console.WriteLine);
         var timer = Stopwatch.StartNew();
@@ -88,8 +91,8 @@ internal static class WidgetChecks
                   isSelectingWindow:false,isCapturing:true,isStarting:false,isPreparingForReload:false,
                   hasPendingFinalization:false,
                   session:{id:'test',status:'running',activeDurationMs:65000,aggregate:{expGained:8000,mesosDelta:350}},
-                  liveRates:{expChart:{from:1,to:4,points:[{at:0,value:8},{at:1,value:5},{at:2,value:0},
-                    {at:3,value:7},{at:4,value:null}],recent:{status:'ready',value:3000}},
+                  liveRates:{expChart:{from:0,to:300000,points:[{at:-1,value:8},{at:280000,value:5},{at:290000,value:0},
+                    {at:300000,value:7},{at:300001,value:null}],recent:{status:'ready',value:3000}},
                     expPerHour:{value:2500},expRealtime:{direction:'up'}},
                   stopCapture(){stops++; live.video.srcObject.getTracks().forEach(t=>t.stop()); live.video.srcObject=null}
                 };
@@ -115,7 +118,8 @@ internal static class WidgetChecks
                     """);
                 for (int n = 0; n < 40 && probe.Current.Elapsed != $"01:0{5+i}"; ++n) await Task.Delay(50);
                 var snap = probe.Current;
-                if (!snap.TrendPoints.SequenceEqual(new double[] {5, 0, 7+i}) || snap.ExpPerHour != "2500" || snap.ExpRealtime != "3000" ||
+                if (!snap.TrendPoints.Select(p=>p.Value).SequenceEqual(new double[] {5, 0, 7+i}) ||
+                    snap.ExpPerHour != "2500" || snap.ExpRealtime != "3000" ||
                     snap.ExpGained != $"+{8000+i}" || snap.Elapsed != $"01:0{5+i}")
                     throw new Exception($"实时数据不匹配 {snap}");
                 widget.Apply(snap, false);
@@ -125,6 +129,7 @@ internal static class WidgetChecks
             }
             if (updates.Count < 4 || updates[^1].At - updates[^4].At > 5000) throw new Exception("刷新被节流");
             Console.WriteLine($"PASS WPF refresh without web intervals, 4 snapshots in {updates[^1].At-updates[^4].At}ms");
+            await CheckTimeline(core, probe, widget, previewFile);
             await core.ExecuteScriptAsync("""
                 live.liveRates.expChart={points:[],recent:{status:'warming'}};
                 live.session.activeDurationMs=69000;
@@ -191,5 +196,94 @@ internal static class WidgetChecks
             core.WebMessageReceived -= Received;
             widget.Close();
         }
+    }
+
+    private static async Task CheckTimeline(CoreWebView2 core, WidgetDataProbe probe, WidgetWindow widget, string? previewFile)
+    {
+        var previews = new List<BitmapSource>();
+        // 保持数值不变，只推进时间。旧点也必须向左移动。
+        async Task Sample(string script, string elapsed)
+        {
+            await core.ExecuteScriptAsync(script + ";window.__mapleWidgetTick(null)");
+            for (int n = 0; n < 40 && probe.Current.Elapsed != elapsed; ++n) await Task.Delay(25);
+            if (probe.Current.Elapsed != elapsed) throw new Exception("未收到趋势快照 " + elapsed);
+            widget.Apply(probe.Current, false);
+        }
+        void CheckX(int index, double secondsAgo)
+        {
+            double expected = 2 + (widget.TrendCanvas.Width - 4) * (1 - secondsAgo / 300);
+            double actual = widget.TrendLine.Points[index].X;
+            if (Math.Abs(actual - expected) > 0.001)
+                throw new Exception($"趋势横坐标异常 {index}: {actual} != {expected}");
+        }
+        CheckX(0, 20);
+        CheckX(2, 0);
+        await Sample("live.liveRates.expChart.to+=5000;live.session.activeDurationMs=73000", "01:13");
+        CheckX(0, 25);
+        CheckX(2, 5);
+        await Sample("live.liveRates.expChart.recent.at=305000;live.session.activeDurationMs=74000", "01:14");
+        CheckX(3, 0);
+        foreach (int seconds in new[] { 60, 150, 310, 320 })
+        {
+            await Sample($$$"""
+                (() => {
+                  const to={{{seconds}}}*1000;
+                  const points=Array.from({length:to/10000},(_,i)=>({
+                    at:(i+1)*10000, value:Math.round(280000+42000*Math.sin(i*1.6)+65000*Math.cos(i*.52))
+                  }));
+                  live.session.activeDurationMs=to;
+                  live.session.aggregate={expGained:Math.round(280000*to/3600000),mesosDelta:Math.round(65*to/1000)};
+                  live.gameState={exp:{absolute:250000,requiredExp:1200000}};
+                  live.liveRates={expChart:{from:to-300000,to,points,recent:{...points.at(-1),status:'ready'}},
+                    expPerHour:{value:280000},mesosPerHour:{value:234000}};
+                })()
+                """, TimeSpan.FromSeconds(seconds).ToString(@"mm\:ss"));
+            int expectedCount = Math.Min(seconds / 10, 31);
+            if (widget.TrendLine.Points.Count != expectedCount) throw new Exception("趋势窗口未正确淘汰旧数据");
+            CheckX(0, (expectedCount - 1) * 10);
+            CheckX(expectedCount - 1, 0);
+            if (previewFile != null && seconds <= 310)
+            {
+                var root = widget.RootBorder;
+                root.Measure(new Size(widget.Width, widget.Height));
+                root.Arrange(new Rect(0, 0, widget.Width, widget.Height));
+                root.UpdateLayout();
+                var image = new RenderTargetBitmap((int)widget.Width * 2, (int)widget.Height * 2, 192, 192, PixelFormats.Pbgra32);
+                image.Render(root);
+                previews.Add(image);
+            }
+        }
+        // 旧版站点只有 SVG 时保留原图横坐标。若连 viewBox 都没有，则按采样间距从右排列。
+        await Sample("""
+            window.savedRates=live.liveRates;
+            live.liveRates=null;
+            pipFixture.document.querySelector('[data-elapsed]').textContent='05:21';
+            pipFixture.document.querySelector('.daily-panel').insertAdjacentHTML('beforeend',
+              '<div class="exp-chart-plot"><svg viewBox="0 0 100 50">' +
+              '<polyline class="exp-chart-line" points="80,7 90,12 100,6"/></svg></div>')
+            """, "05:21");
+        CheckX(0, 60);
+        CheckX(2, 0);
+        await Sample("""
+            pipFixture.document.querySelector('[data-elapsed]').textContent='05:22';
+            pipFixture.document.querySelector('svg').removeAttribute('viewBox')
+            """, "05:22");
+        CheckX(0, 20);
+        CheckX(2, 0);
+        await core.ExecuteScriptAsync("live.liveRates=savedRates;pipFixture.document.querySelector('.exp-chart-plot').remove()");
+        if (previewFile != null)
+        {
+            var row = new DrawingVisual();
+            using (var g = row.RenderOpen())
+                for (int i = 0; i < previews.Count; ++i)
+                    g.DrawImage(previews[i], new Rect((widget.Width + 12) * i, 0, widget.Width, widget.Height));
+            var sheet = new RenderTargetBitmap((int)(widget.Width * 3 + 24) * 2, (int)widget.Height * 2, 192, 192, PixelFormats.Pbgra32);
+            sheet.Render(row);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(sheet));
+            using var file = File.Create(previewFile);
+            encoder.Save(file);
+        }
+        Console.WriteLine("PASS right-aligned 5-minute trend: 20s, time-only shift, latest sample, 60s, 150s, 310s, 320s and SVG fallback");
     }
 }

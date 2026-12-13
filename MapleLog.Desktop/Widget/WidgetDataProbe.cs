@@ -210,24 +210,46 @@ public sealed class WidgetDataProbe
     } catch(e){ return ''; }
   }
 
+  // 保留横坐标。旧版画中画里直接沿用 SVG 的时间轴，避免将短折线拉满。
   function series(doc) {
     const line = doc.querySelector('.exp-chart-plot .exp-chart-line');
     if (!line) return null;
+    const box = line.ownerSVGElement?.viewBox?.baseVal;
+    const samples = [];
     const points = line.getAttribute('points');
     const path = line.getAttribute('d');
     const isStraightPath = path && !/[a-z]/i.test(path.replace(/[ML]/g, '').replace(/e[+-]?\d+/gi, ''));
     if (!points && !isStraightPath) {
       const length = line.getTotalLength?.();
       if (!Number.isFinite(length) || length <= 0) return null;
-      return Array.from({ length: 40 }, (_, i) => -line.getPointAtLength(length * i / 39).y);
+      for (let i = 0; i < 40; ++i) samples.push(line.getPointAtLength(length * i / 39));
+    } else {
+      const coords = (points || path).match(/[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi);
+      if (!coords || coords.length < 4 || coords.length % 2 !== 0) return null;
+      for (let i = Math.max(0, coords.length - 80); i < coords.length; i += 2)
+        samples.push({x:Number(coords[i]),y:Number(coords[i+1])});
     }
+    return {expChart:samples.map(p => -p.y),
+      expChartX:box?.width > 0 ? samples.map(p => (p.x - box.x) / box.width) : undefined};
+  }
 
-    const coords = (points || path).match(/[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi);
-    if (!coords || coords.length < 4 || coords.length % 2 !== 0) return null;
-
-    const values = [];
-    for (let i = 1; i < coords.length; i += 2) values.push(-Number(coords[i]));
-    return values.slice(-40);
+  function liveSeries(chart) {
+    if (!Array.isArray(chart?.points)) return null;
+    if (!chart.points.length) return {};
+    // 网页的常规窗口是最近 5 分钟。起步时仅有右侧的几个点，窗口随数据时间推进。
+    const span = 5 * 60 * 1000;
+    const to = Number.isFinite(chart.to) ? chart.to : chart.points.at(-1)?.at;
+    if (!Number.isFinite(to))
+      return {expChart:chart.points.map(p => p?.value).filter(Number.isFinite).slice(-40)};
+    const from = to - span;
+    const start = Number.isFinite(chart.from) ? Math.max(chart.from, from) : from;
+    const valid = p => Number.isFinite(p?.at) && Number.isFinite(p.value) &&
+      p.at >= start && p.at <= to;
+    const samples = chart.points.filter(valid).slice(-40);
+    const recent = chart.recent;
+    if (recent?.status === 'ready' && valid(recent) && (!samples.length || recent.at > samples.at(-1).at))
+      samples.push(recent);
+    return {expChart:samples.map(p => p.value), expChartX:samples.map(p => (p.at - from) / span)};
   }
 
   function getPiP() {
@@ -329,9 +351,7 @@ public sealed class WidgetDataProbe
       mesosNet:number(agg.mesosDelta, true),
       elapsed:elapsed(session.activeDurationMs ?? agg.durationMs ?? 0)
     };
-    const values = Array.isArray(chart?.points) ? chart.points.filter(p =>
-      Number.isFinite(p?.value) && !(p.at < chart.from || p.at > chart.to)).slice(-40).map(p => p.value) : null;
-    return {fields, status, values};
+    return {fields, status, trend:liveSeries(chart)};
   }
 
   function collect(doc){
@@ -360,10 +380,8 @@ public sealed class WidgetDataProbe
       live: !!direct,
       status: direct?.status ?? txt(doc, '[data-status], ' + SEL.status),
       fields: fields,
-      series: {}
+      series: direct?.trend ?? series(doc) ?? {}
     };
-    const ys = direct?.values ?? series(doc);
-    if (ys) out.series.expChart = ys;
     return out;
   }
 

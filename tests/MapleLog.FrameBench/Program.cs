@@ -160,7 +160,8 @@ internal static class Program
             }
             if (checkWidget)
             {
-                await WidgetChecks.Run(core);
+                int preview = Array.IndexOf(args, "--preview");
+                await WidgetChecks.Run(core, preview >= 0 ? args[preview + 1] : null);
                 return;
             }
             if (checkEvents)

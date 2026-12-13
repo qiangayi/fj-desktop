@@ -22,7 +22,7 @@ public partial class WidgetWindow : Window
     private static readonly Brush PositiveBrush = MakeBrush(0x3D, 0xD5, 0x6A);
     private static readonly Brush NegativeBrush = MakeBrush(0xED, 0x4A, 0x4A);
     private static readonly Brush NeutralBrush = MakeBrush(0x8A, 0x90, 0xA0);
-    private IReadOnlyList<double> _trendPoints = Array.Empty<double>();
+    private IReadOnlyList<TrendPoint> _trendPoints = Array.Empty<TrendPoint>();
     private string _recordingStatus = "";
     private string? _actionFeedback;
 
@@ -158,7 +158,7 @@ public partial class WidgetWindow : Window
     }
 
     /// <summary>把趋势采样画成迷你折线。</summary>
-    private void DrawTrend(IReadOnlyList<double> points)
+    private void DrawTrend(IReadOnlyList<TrendPoint> points)
     {
         TrendLine.Points.Clear();
         if (points.Count < 2)
@@ -172,20 +172,19 @@ public partial class WidgetWindow : Window
         var h = TrendCanvas.ActualHeight > 0 ? TrendCanvas.ActualHeight : TrendCanvas.Height;
         if (w <= 0 || h <= 0) return;
 
-        var min = points.Min();
-        var max = points.Max();
+        var min = points.Min(p => p.Value);
+        var max = points.Max(p => p.Value);
         var span = max - min;
         if (span <= 0) span = 1;
 
         var pad = 2.0;
         var usableH = Math.Max(1, h - pad * 2);
-        var step = points.Count > 1 ? (w - pad * 2) / (points.Count - 1) : 0;
+        var usableW = Math.Max(1, w - pad * 2);
 
-        for (var i = 0; i < points.Count; i++)
+        foreach (var point in points)
         {
-            var x = pad + i * step;
-            // SVG y 轴向下：值越大 → y 越小（画在上方）
-            var y = pad + usableH - (points[i] - min) / span * usableH;
+            var x = pad + point.Position * usableW;
+            var y = pad + usableH - (point.Value - min) / span * usableH;
             TrendLine.Points.Add(new Point(x, y));
         }
     }

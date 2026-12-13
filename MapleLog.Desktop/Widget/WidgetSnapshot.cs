@@ -5,6 +5,9 @@ using System.Text.RegularExpressions;
 
 namespace MapleLog.Desktop.Widget;
 
+/// <summary>Position 是采样时间在可见窗口中的相对位置，0 为最左，1 为最右。</summary>
+public readonly record struct TrendPoint(double Position, double Value);
+
 /// <summary>
 /// 小组件显示用数据快照。WidgetDataProbe 优先读取实时统计，兼容旧版站点的画中画文本。
 /// </summary>
@@ -38,7 +41,7 @@ public sealed record WidgetSnapshot
     public string Elapsed { get; init; } = "00:00";
 
     /// <summary>趋势折线采样。</summary>
-    public IReadOnlyList<double> TrendPoints { get; init; } = Array.Empty<double>();
+    public IReadOnlyList<TrendPoint> TrendPoints { get; init; } = Array.Empty<TrendPoint>();
 
     public string PrimaryAction { get; init; } = "";
     public bool CanPrimary { get; init; }
@@ -49,7 +52,7 @@ public sealed record WidgetSnapshot
 
 /// <summary>
 /// 解析注入脚本回传的 widgetData 消息 → WidgetSnapshot。
-/// 消息结构：{ type:'widgetData', status, fields:{...}, series:{expChart:[...]} }
+/// 消息结构：{ type:'widgetData', status, fields:{...}, series:{expChart:[...], expChartX:[...]} }
 /// </summary>
 public static class WidgetSnapshotParser
 {
@@ -67,9 +70,21 @@ public static class WidgetSnapshotParser
         if (trendRaw.Contains('▲') || trendRaw.Contains('↑') || trendRaw.StartsWith('+')) trend = 1;
         else if (trendRaw.Contains('▼') || trendRaw.Contains('↓') || trendRaw.StartsWith('-')) trend = -1;
 
-        IReadOnlyList<double> pts = Array.Empty<double>();
-        if (series != null && series.TryGetValue("expChart", out var arr) && arr != null && arr.Length > 0)
-            pts = arr;
+        var pts = Array.Empty<TrendPoint>();
+        if (series != null && series.TryGetValue("expChart", out var values) && values.Length > 0)
+        {
+            pts = new TrendPoint[values.Length];
+            series.TryGetValue("expChartX", out var positions);
+            // 旧版消息缺少时间时，按网页每 10 秒一次、5 分钟共 30 个间隔靠右排列。
+            var intervals = Math.Max(30, values.Length - 1);
+            for (var i = 0; i < values.Length; ++i)
+            {
+                var x = positions?.Length == values.Length && double.IsFinite(positions[i])
+                    ? Math.Clamp(positions[i], 0, 1)
+                    : 1.0 - (double)(values.Length - 1 - i) / intervals;
+                pts[i] = new TrendPoint(x, values[i]);
+            }
+        }
 
         return new WidgetSnapshot
         {
