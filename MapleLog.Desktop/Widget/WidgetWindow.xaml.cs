@@ -11,7 +11,7 @@ using MapleLog.Desktop.Bridge;
 namespace MapleLog.Desktop.Widget;
 
 /// <summary>
-/// 原生小组件窗口（自绘）：数据来自站点小组件 DOM（WidgetDataProbe），
+/// 原生小组件窗口（自绘），由 WidgetDataProbe 读取站点实时统计，
 /// 窗口完全由原生控制——可拖动、可置顶、无黑边、无地址栏、尺寸精确。
 /// </summary>
 public partial class WidgetWindow : Window
@@ -122,6 +122,8 @@ public partial class WidgetWindow : Window
             ? NeutralBrush
             : negative ? NegativeBrush : PositiveBrush;
 
+        TrendHint.Visibility = s.Status == "记录中" && s.TrendPoints.Count < 2
+            ? Visibility.Visible : Visibility.Collapsed;
         if (!_trendPoints.SequenceEqual(s.TrendPoints))
         {
             _trendPoints = s.TrendPoints;

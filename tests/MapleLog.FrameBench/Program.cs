@@ -85,6 +85,8 @@ internal static class Program
     {
         bool checkOcr = args.Contains("--ocr");
         bool checkEvents = args.Contains("--events");
+        bool checkWidget = args.Contains("--widget");
+        bool checkWidgetSite = args.Contains("--widget-site");
         var dir = Directory.CreateTempSubdirectory("MapleLog-FrameBench-");
         BridgeLog.LogPath = Path.Combine(dir.FullName, "bridge.log");
         Environment.SetEnvironmentVariable("MAPLELOG_SAVE_DIAGNOSTIC_IMAGES", "0");
@@ -117,17 +119,30 @@ internal static class Program
             await web.EnsureCoreWebView2Async(env);
             var core = web.CoreWebView2;
             Console.WriteLine($"WebView2 {env.BrowserVersionString}, {W}x{H}, {Environment.ProcessorCount} logical CPUs");
-            // 只用本地测试页，拦截所有网页请求，绝不连接线上账号或上传数据。
+            // 默认只用本地测试页。站点兼容性检查另开临时配置，只允许读取首页和静态资源。
             core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
             core.WebResourceRequested += (_, e) =>
             {
+                if (checkWidgetSite)
+                {
+                    var uri = new Uri(e.Request.Uri);
+                    bool site = uri.Host == "fj.need.run" && (uri.AbsolutePath == "/" ||
+                        uri.AbsolutePath.StartsWith("/assets/") || uri.AbsolutePath.StartsWith("/fonts/"));
+                    bool library = uri.Host == "registry.npmmirror.com" &&
+                        (uri.AbsolutePath.EndsWith(".js") || uri.AbsolutePath.EndsWith(".css"));
+                    if (e.Request.Method == "GET" && uri.Scheme == "https" && (site || library)) return;
+                    e.Response = env.CreateWebResourceResponse(null, 403, "Blocked", "");
+                    return;
+                }
+                bool live = checkWidget && e.Request.Uri == WidgetChecks.LiveUrl;
                 bool worker = (checkOcr || checkEvents) && e.Request.Uri == OcrChecks.WorkerUrl;
-                var content = worker ? OcrChecks.Worker : "<!doctype html><video muted autoplay></video>";
-                var type = worker ? "application/javascript" : "text/html";
+                var content = live ? WidgetChecks.Module :
+                    worker ? OcrChecks.Worker : "<!doctype html><video muted autoplay></video>";
+                var type = worker || live ? "application/javascript" : "text/html";
                 e.Response = env.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(content)),
                     200, "OK", $"Content-Type: {type}\r\nCache-Control: no-store");
             };
-            if (!checkOcr) await core.AddScriptToExecuteOnDocumentCreatedAsync(Probe);
+            if (!checkOcr && !checkWidgetSite) await core.AddScriptToExecuteOnDocumentCreatedAsync(Probe);
             using var bridge = new NativeBridge(core, settings, owner);
             await bridge.InjectScriptAsync();
             var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -138,6 +153,16 @@ internal static class Program
             };
             core.Navigate("https://fj.need.run/");
             await loaded.Task.WaitAsync(TimeSpan.FromSeconds(12));
+            if (checkWidgetSite)
+            {
+                await WidgetChecks.CheckSite(core);
+                return;
+            }
+            if (checkWidget)
+            {
+                await WidgetChecks.Run(core);
+                return;
+            }
             if (checkEvents)
             {
                 await EventChecks.Run(core, env, source, args.Contains("--reverse"), args.Contains("--monitor"));

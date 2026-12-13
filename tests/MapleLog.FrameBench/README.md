@@ -14,6 +14,7 @@ cargo test --locked --release --manifest-path $manifest
 cargo build --locked --release --manifest-path $manifest
 dotnet build tests/MapleLog.FrameBench -c Debug
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --settings
+dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --widget
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --ocr
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --rates
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --events --monitor
@@ -22,9 +23,11 @@ dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --reverse
 ```
 
-需在可用的交互式 Windows 桌面运行。基准程序创建独立的临时配置、日志和 WebView2 目录，拦截页面请求并返回本地测试页。测试源为固定随机纹理和彩色方格，右下角 40 × 40 像素定时翻转。测试窗口位于底层，不激活且鼠标穿透，桌面合成透明度为 1/255。完全移出屏幕可能使 Windows 跳过绘制，导致黑帧和失真的 PNG 耗时。
+需在可用的交互式 Windows 桌面运行。基准程序创建独立的临时配置、日志和 WebView2 目录，上述命令拦截页面请求并返回本地测试页。测试源为固定随机纹理和彩色方格，右下角 40 × 40 像素定时翻转。测试窗口位于底层，不激活且鼠标穿透，桌面合成透明度为 1/255。完全移出屏幕可能使 Windows 跳过绘制，导致黑帧和失真的 PNG 耗时。
 
 - `--settings` 在独立临时目录中打开离屏 WPF 设置窗口，检查默认值、诊断模式切换、保存与取消、重启生效、环境变量覆盖、损坏配置和写入失败。可追加 `--preview <文件路径.png>` 导出设置窗口的实际渲染图。此项不启动网页或采集游戏画面。
+- `--widget` 让模拟画中画停留在「等待开始记录」，禁用网页周期定时器。检查 WPF 主动读取实时数据、绘制曲线、清除旧曲线和等待采样提示。覆盖重新打开组件、记录切换、保存待完成、预览及其他共享画面功能，以及有无原生小组件时的自动停截。
+- 单独执行 `dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --widget-site` 可联网检查当前站点的实时统计和截屏接口。此项使用临时 WebView2 配置，只允许读取站点首页、静态资源和依赖脚本、样式。无需登录，不开始记录。
 - `--ocr` 使用本地测试页和两张合成数字图。检查网页初始化时能获取字典、原生模型按需加载、两次并发请求只加载一次且各自收到正确结果。可另建临时副本，保留字典并用无效的模型文件模拟启动失败，在副本中运行 `MapleLog.FrameBench.exe --ocr --expect-fallback`。测试 Worker 只检查回退时是否收到初始化和原图，不执行网页模型推理。
 - `--rates` 检查首次使用的中档和每秒 20 帧事件采样、旧配置缺省值迁移、所有手动选择的保留，以及同一视频流内的调速。通过网页发回的绘制确认时间计算实际送达频率，覆盖每秒 0.5、8、1、0.25、4 帧。
 - `--events` 在同一路 WGC 截图中切换每秒 30、20、10 帧，`--reverse` 颠倒顺序。每档预热 1.5 秒，随后依次显示 12 个持续 600 ms、20 个持续 250 ms、12 个持续 80 ms 的数字。识别区域外另放序号标记，区分漏帧与 OCR 错误，数据只取自传到网页的画面。`--monitor` 额外等待满一分钟，检查定时和停截日志。

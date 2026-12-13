@@ -123,7 +123,9 @@
 
                 <Canvas x:Name="TrendCanvas" Grid.Column="2" Width="86" Height="34"
                         VerticalAlignment="Center" Margin="4,10,0,0">
-                    <Polyline x:Name="TrendLine" Stroke="#FFE87834" StrokeThickness="1.6"/>
+                    <TextBlock x:Name="TrendHint" Visibility="Collapsed" Text="趋势采样中"
+                               Canvas.Top="10" Width="86" TextAlignment="Center" FontSize="10" Foreground="#FF8A90A0"/>
+                    <Polyline x:Name="TrendLine" Visibility="Collapsed" Stroke="#FFE87834" StrokeThickness="1.6"/>
                 </Canvas>
             </Grid>
 

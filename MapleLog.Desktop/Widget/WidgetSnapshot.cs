@@ -6,14 +6,14 @@ using System.Text.RegularExpressions;
 namespace MapleLog.Desktop.Widget;
 
 /// <summary>
-/// 小组件显示用数据快照。字段来自站点小组件 DOM 的精确选择器（见 WidgetDataProbe）。
+/// 小组件显示用数据快照。WidgetDataProbe 优先读取实时统计，兼容旧版站点的画中画文本。
 /// </summary>
 public sealed record WidgetSnapshot
 {
     /// <summary>站点状态：idle/确认中/记录中/正在结束…</summary>
     public string Status { get; init; } = "";
 
-    /// <summary>平均经验/小时（原样保留站点格式）。</summary>
+    /// <summary>平均经验/小时。</summary>
     public string ExpPerHour { get; init; } = "--";
 
     /// <summary>实时经验/小时。</summary>

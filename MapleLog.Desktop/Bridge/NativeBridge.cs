@@ -46,6 +46,8 @@ public sealed class NativeBridge : IDisposable
     private bool _awaitingRgba;
     private int _ocrServed;
     private readonly Widget.WidgetDataProbe _widgetProbe;
+    private readonly DispatcherTimer _pageTimer;
+    private bool _pageTickPending;
     private readonly DispatcherTimer _widgetVisibilityTimer;
     private Widget.WidgetWindow? _widgetWindow;
     private string? _siteWidgetMarker;
@@ -91,6 +93,11 @@ public sealed class NativeBridge : IDisposable
 
         _widgetProbe = new Widget.WidgetDataProbe(_core, m => BridgeLog.Write(m));
         _widgetProbe.SnapshotUpdated += OnWidgetSnapshot;
+        _pageTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(1)
+        };
+        _pageTimer.Tick += PollPage;
         _widgetVisibilityTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {
             Interval = TimeSpan.FromMilliseconds(250)
@@ -123,8 +130,30 @@ public sealed class NativeBridge : IDisposable
             ? BridgeScript.Replace("const lazyBrowserOcr = false;", "const lazyBrowserOcr = true;", StringComparison.Ordinal)
             : BridgeScript;
         await _core.AddScriptToExecuteOnDocumentCreatedAsync(script);
-        // 小组件数据探针（评估原生自绘可行性）
+        // 小组件实时统计与结束记录检查
         await _widgetProbe.InjectAsync();
+        if (!_disposed) _pageTimer.Start();
+    }
+
+    // 主窗口被游戏覆盖时 WebView2 可将 JS 计时器节流至每分钟一次。
+    // 保持一次只有一个在途请求，浏览器卡顿时不积压轮询。
+    private async void PollPage(object? sender, EventArgs args)
+    {
+        if (_pageTickPending || _disposed || _widgetsClosing) return;
+        _pageTickPending = true;
+        try
+        {
+            if (!IsCaptureSite(_core.Source)) return;
+            var marker = _widgetWindow?.IsVisible == true && _hiddenSiteWidget is { } pip &&
+                IsSiteWidgetWindow(pip.Handle, pip.BrowserPid, pip.Marker) &&
+                GetWindowRect(pip.Handle, out var rect) && IsOffscreen(rect) ? pip.Marker : null;
+            await _core.ExecuteScriptAsync($"window.__mapleWidgetTick?.({JsonSerializer.Serialize(marker)})");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException or OperationCanceledException)
+        {
+            if (!_disposed) BridgeLog.Write($"网页采样暂不可用：{ex.GetType().Name}");
+        }
+        finally { _pageTickPending = false; }
     }
 
     // ==================== OCR 引擎加载 ====================
@@ -497,7 +526,13 @@ public sealed class NativeBridge : IDisposable
             GetWindowRect(hwnd, out bounds) && IsOffscreen(bounds);
     }
 
-    private static bool IsOffscreen(WindowBounds bounds) => bounds.Left == OffscreenPosition && bounds.Top == OffscreenPosition;
+    // Chromium 可能把 -32000 修正为虚拟桌面外的其他坐标。按实际相交区域判断，
+    // 避免对已经隐藏的窗口反复移动。只有带本实例随机标记的窗口会进入此路径。
+    private static bool IsOffscreen(WindowBounds bounds) =>
+        bounds.Right <= GetSystemMetrics(76) || bounds.Bottom <= GetSystemMetrics(77);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index); // SM_XVIRTUALSCREEN / SM_YVIRTUALSCREEN
 
     private void RestoreOwnedSiteWidget()
     {
@@ -1021,6 +1056,8 @@ public sealed class NativeBridge : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _pageTimer.Stop();
+        _pageTimer.Tick -= PollPage;
         lock (_ocrQueueLock) { _ocrQueue.Clear(); }
         _widgetProbe.SnapshotUpdated -= OnWidgetSnapshot;
         ResetWidget();
@@ -1101,6 +1138,7 @@ public sealed class NativeBridge : IDisposable
     window.__mapleStream = null;
     clearTimeout(session.timer);
     session.unwatch?.();
+    session.unwatchEnding?.();
     if (session.stream) {
       for (const track of session.stream.getTracks()) {
         if (track.readyState !== 'ended') track.stop();
@@ -1186,6 +1224,7 @@ public sealed class NativeBridge : IDisposable
         canvas: canvas, stream: null, decoding: false
       };
       observeTier(session);
+      watchEnding(session);
       session.fps = frameRate(options?.video?.frameRate) ?? session.tierFps;
       session.followsTier = session.fps === session.tierFps;
       session.ready = new Promise((resolve, reject) => {
@@ -1264,12 +1303,27 @@ public sealed class NativeBridge : IDisposable
     });
   }
 
-  // 仅适配已验证的站点模块。站点更新时继续保留手动停止截屏。
+  function watchEnding(session) {
+    const live = window.Pinia?.getActivePinia?.()?._s?.get('live');
+    if (!live || typeof window.Vue?.watch !== 'function' || session.unwatchEnding) return;
+    session.unwatchEnding = window.Vue.watch(() => live.isEnding, (ending, wasEnding) => {
+      if (session !== capture) return;
+      if (ending === true) {
+        session.savedId = null;
+        session.endingId = live.session?.id;
+      }
+      if (ending === false && wasEnding === true && session.endingId &&
+          live.session?.id === session.endingId && live.session.status === 'ended')
+        session.savedId = session.endingId;
+    }, {flush:'sync'});
+  }
+
+  // 只复用站点已加载的 live 模块。接口、录制身份或画面使用方不明确时保留手动停止。
   (function watchRecordFinalization() {
     if (window.top !== window || !webview || location.origin !== 'https://fj.need.run' ||
         typeof PerformanceObserver !== 'function') return;
 
-    const moduleUrl = location.origin + '/assets/live-BecrYpZj.js';
+    let moduleUrl;
     function log(message) {
       try { webview.postMessage(JSON.stringify({type:'debug', msg:message})); } catch (e) {}
     }
@@ -1286,49 +1340,48 @@ public sealed class NativeBridge : IDisposable
       });
     }
 
-    async function attach() {
-      try {
-        // 此模块已由页面加载。t 是 live store，C 查询画面使用方。
-        const liveModule = await import(moduleUrl);
-        if (typeof liveModule.t !== 'function' || typeof liveModule.C !== 'function' ||
-            typeof window.Vue?.watch !== 'function') return;
-        const live = liveModule.t();
-        if (live?.$id !== 'live' || typeof live.stopCapture !== 'function' ||
-            typeof live.isEnding !== 'boolean' || typeof live.hasPendingFinalization !== 'boolean') return;
-
-        window.Vue.watch(() => live.isEnding, async (ending, wasEnding) => {
-          if (ending !== false || wasEnding !== true || !capture?.stream) return;
-
-          // 等站点结束保存的回调退栈，再检查记录与当前画面使用方。
-          const session = capture;
-          await Promise.resolve();
-          try {
-            if (capture !== session || location.pathname !== '/' ||
-                live.session?.status !== 'ended' || live.hasPendingFinalization !== false ||
-                live.isEnding !== false || live.isStarting !== false ||
-                live.isSelectingWindow !== false || live.isPreparingForReload !== false ||
-                live.isCapturing !== true || window.documentPictureInPicture?.window ||
-                document.pictureInPictureElement || hasVisiblePreview(liveModule.D?.video) ||
-                liveModule.C('buffs') !== false || liveModule.C('world-navigation') !== false) return;
-
-            await live.stopCapture();
-            if (capture !== session) log('记录保存完成，已自动停止截屏');
-          } catch (e) {
-            log('自动停止截屏未完成: ' + e.message);
-          }
-        }, {flush:'sync'});
-        log('记录结束自动停截屏已就绪');
-      } catch (e) {
-        log('自动停截屏接口不可用: ' + e.message);
-      }
-    }
-
     const resources = new PerformanceObserver(list => {
-      if (!list.getEntries().some(entry => entry.name === moduleUrl)) return;
-      resources.disconnect();
-      void attach();
+      for (const entry of list.getEntries()) {
+        const url = new URL(entry.name, location.href);
+        if (url.origin === location.origin && /^\/assets\/live-[\w-]+\.js$/.test(url.pathname))
+          moduleUrl = url.href;
+      }
     });
     resources.observe({type:'resource', buffered:true});
+
+    window.__mapleCheckFinalization = async function(mirroredPiP) {
+      const session = capture;
+      if (!session?.stream) return;
+      watchEnding(session);
+      const live = window.Pinia?.getActivePinia?.()?._s?.get('live');
+      if (!session.savedId || !live || live.isEnding || live.hasPendingFinalization) return;
+      const id = session.savedId;
+      session.savedId = null;
+      if (live.session?.id !== id || live.session.status !== 'ended') return;
+      try {
+        if (!moduleUrl) return log('未找到已加载的 live 模块，保留截屏');
+        const mod = await import(moduleUrl);
+        // 校验 store、实际 video 和统计消费者，不能把压缩后的任意同名导出当作查询函数。
+        const hasConsumer = mod.W?.video === live.video ? mod.B :
+          mod.D?.video === live.video ? mod.C : null;
+        if (!live.video || mod.t?.$id !== 'live' || mod.t() !== live ||
+            typeof hasConsumer !== 'function' || hasConsumer('statistics') !== true ||
+            typeof live.stopCapture !== 'function') return log('画面使用方接口未确认，保留截屏');
+        const pip = window.documentPictureInPicture?.window;
+        if (capture !== session || location.pathname !== '/' || live.session?.id !== id ||
+            live.session.status !== 'ended' || live.hasPendingFinalization !== false ||
+            live.isEnding !== false || live.isStarting !== false || live.isSelectingWindow !== false ||
+            live.isPreparingForReload !== false || live.isInitializingCalibration ||
+            live.firstUseCalibrationBlocking || live.isCapturing !== true ||
+            (pip && pip !== mirroredPiP) || document.pictureInPictureElement ||
+            hasVisiblePreview(live.video) || hasConsumer('buffs') !== false ||
+            hasConsumer('world-navigation') !== false) return log('页面仍在使用画面，保留截屏');
+        await live.stopCapture();
+        if (capture !== session) log('记录保存完成，已自动停止截屏');
+      } catch (e) {
+        log('自动停止截屏未完成: ' + e.message);
+      }
+    };
   })();
 
   // ===== M3：拦截站点 OCR worker 的 predict 请求，改用原生 OCR =====  // 站点契约（dist-BOVO4DKv.js 实证）：

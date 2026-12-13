@@ -9,9 +9,8 @@ namespace MapleLog.Desktop.Widget;
 /// <summary>
 /// 小组件数据采集。
 ///
-/// 关键点（踩坑实证）：脚本运行在 PiP 文档内部时没有 window.chrome.webview（桥只在主文档），
-/// 所以 send() 会静默失败。正确做法：脚本注入主文档，在主文档里轮询读取 PiP 的文档
-/// （Document PiP 与 opener 同源，可直接访问 window.documentPictureInPicture.window.document）。
+/// WPF 在主文档上触发采样。统计数据优先取自网页的 live store，
+/// 画中画只负责窗口标记、操作按钮和旧版站点兼容。
 /// </summary>
 public sealed class WidgetDataProbe
 {
@@ -76,7 +75,8 @@ public sealed class WidgetDataProbe
             _msgCount++;
             if (_msgCount <= 3 || _msgCount % 60 == 0)
             {
-                _log($"widgetData#{_msgCount} status={status} avg={snap.ExpPerHour} rt={snap.ExpRealtime} " +
+                var source = msg.TryGetProperty("live", out var live) && live.ValueKind == JsonValueKind.True ? "live" : "DOM";
+                _log($"widgetData#{_msgCount} source={source} status={status} avg={snap.ExpPerHour} rt={snap.ExpRealtime} " +
                      $"mesos={snap.MesosPerHour} net={snap.MesosNet} gained={snap.ExpGained} " +
                      $"eta={snap.EtaToLevel} elapsed={snap.Elapsed} pts={snap.TrendPoints.Count}");
             }
@@ -89,10 +89,10 @@ public sealed class WidgetDataProbe
         }
     }
 
-    // 脚本注入主文档；在主文档里轮询 PiP 文档并抓数据（主文档才有 webview 桥）
+    // 由主文档读取网页实时统计和画中画按钮，并通过 WebView2 桥回传。
     private const string ProbeScript = @"
 (function(){
-  if (window.top !== window || window.__mapleWidgetProbe) return;
+  if (window.top !== window || location.origin !== 'https://fj.need.run' || window.__mapleWidgetProbe) return;
   window.__mapleWidgetProbe = true;
 
   function log(m){
@@ -259,10 +259,87 @@ public sealed class WidgetDataProbe
     return true;
   };
 
+  const compact = new Intl.NumberFormat('zh-CN', { notation:'compact', maximumFractionDigits:1 });
+  function number(value, signed = false) {
+    if (!Number.isFinite(value)) return '--';
+    return (signed && value > 0 ? '+' : '') + compact.format(value);
+  }
+  function elapsed(ms) {
+    const seconds = Math.max(0, Math.floor(ms / 1000));
+    const pad = n => String(n).padStart(2, '0');
+    return (seconds >= 3600 ? pad(Math.floor(seconds / 3600)) + ':' : '') +
+      pad(Math.floor(seconds / 60) % 60) + ':' + pad(seconds % 60);
+  }
+  function eta(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return '--';
+    const minutes = Math.ceil(ms / 60000);
+    return minutes >= 60 ? Math.floor(minutes / 60) + '小时' + minutes % 60 + '分' : minutes + '分钟';
+  }
+
+  // PiP 被移出屏幕后，网页的 ExpRateChart 会在 document.hidden 时冻结旧模型。
+  // 取网页已算好的速率点，不用累计经验去近似时速，也不跨会话保留旧曲线。
+  function liveSnapshot() {
+    const stores = window.Pinia?.getActivePinia?.()?._s;
+    const live = stores?.get('live');
+    const session = live?.session;
+    const rates = live?.liveRates;
+    if (!session || !rates || !session.aggregate) return null;
+    const app = stores.get('app');
+    const agg = session.aggregate, chart = rates.expChart;
+    const recent = chart?.recent, read = rates.expReadout;
+    const pct = rates.percentageExp ?? agg.percentageExp;
+    const partial = rates.partialExp ?? agg.partialExp;
+    const pending = read?.status === 'updating';
+    const recovery = read?.scope === 'recovery';
+    const stale = read ? ['stale','recovering'].includes(read.status) :
+      ['pending-transition','unresolved-level'].includes(rates.expPerHour?.calculationStatus);
+    let avg = rates.expPerHour?.value ?? agg.expPerHour;
+    let gain = agg.expGained;
+    if (pct) {
+      avg = recent?.status === 'stale' && session.status === 'running' ? null : pct.perHour;
+      gain = pct.gained;
+    } else if (partial && !recovery) {
+      avg = agg.expPerHour;
+      gain = partial.gained;
+    } else if (stale) {
+      avg = gain = null;
+    } else if (pending) {
+      avg = read.lastConfirmed?.value;
+      gain = read.lastConfirmed?.netGain;
+    } else if (recovery) {
+      avg = rates.expRecovery?.value;
+      gain = null;
+    } else if (rates.expPerHour?.status === 'unavailable') avg = null;
+    const realtime = recent ? (recent.status === 'ready' ? recent.value : null) : rates.expRealtime?.value;
+    const rate = app?.levelEtaMode !== 'average' && Number.isFinite(realtime) ? realtime : avg;
+    const point = read?.lastConfirmed?.point ?? live.gameState?.exp ?? session.endState?.exp;
+    const etaMs = pct ? (avg == null ? null : pct.etaMs) :
+      !stale && !partial?.waitingForLevel && rate > 0 && Number.isFinite(point?.requiredExp) &&
+      Number.isFinite(point?.absolute) ? (point.requiredExp - point.absolute) * 3600000 / rate : null;
+    const direction = session.status === 'running' && !pct && !partial && !stale && !pending &&
+      !recovery && Number.isFinite(realtime) ? rates.expRealtime?.direction : null;
+    const unit = pct ? ' pp' : '';
+    const exp = (v, signed) => Number.isFinite(v) ? number(v, signed) + unit : '--';
+    const status = live.isEnding ? '正在结束' : live.isStarting ? '确认中' :
+      ({running:'记录中', paused:'已暂停', ended:'已结束', interrupted:'已中断', idle:'空闲'})[session.status];
+    const fields = {
+      average:exp(avg), realtime:exp(realtime), expGained:exp(gain, true), eta:eta(etaMs),
+      expTrend:direction === 'up' ? '▲' : direction === 'down' ? '▼' : '',
+      mesosRate:number(rates.mesosPerHour?.value ?? agg.mesosPerHour),
+      mesosNet:number(agg.mesosDelta, true),
+      elapsed:elapsed(session.activeDurationMs ?? agg.durationMs ?? 0)
+    };
+    const values = Array.isArray(chart?.points) ? chart.points.filter(p =>
+      Number.isFinite(p?.value) && !(p.at < chart.from || p.at > chart.to)).slice(-40).map(p => p.value) : null;
+    return {fields, status, values};
+  }
+
   function collect(doc){
     const controls = getControls(doc);
-    const meta = readMeta(doc);
-    const fields = {
+    let direct;
+    try { direct = liveSnapshot(); } catch(e) { log('统计数据不可用，使用网页组件'); }
+    const meta = direct ? null : readMeta(doc);
+    const fields = direct?.fields ?? {
       average:   rateText(doc, SEL.average),
       realtime:  rateText(doc, SEL.realtime),
       expTrend:  txt(doc, SEL.trendArrow),
@@ -271,18 +348,21 @@ public sealed class WidgetDataProbe
       expGained: meta.expGained,
       mesosRate: moneyRate(doc),
       mesosNet:  net(doc),
-      elapsed:   txt(doc, '[data-elapsed], ' + SEL.elapsed),
+      elapsed:   txt(doc, '[data-elapsed], ' + SEL.elapsed)
+    };
+    Object.assign(fields, {
       primaryAction: controls.primaryAction,
       canPrimary: String(canClick(controls.primary)),
       canStop: String(canClick(controls.end))
-    };
+    });
     const out = {
       type: 'widgetData',
-      status: txt(doc, '[data-status], ' + SEL.status),
+      live: !!direct,
+      status: direct?.status ?? txt(doc, '[data-status], ' + SEL.status),
       fields: fields,
       series: {}
     };
-    const ys = series(doc);
+    const ys = direct?.values ?? series(doc);
     if (ys) out.series.expChart = ys;
     return out;
   }
@@ -298,10 +378,12 @@ public sealed class WidgetDataProbe
     send({ type: 'widgetUnavailable' });
   }
 
-  setInterval(function() {
+  // 由 WPF 的 DispatcherTimer 唤起，主页面在全屏游戏后面时不依赖浏览器定时器。
+  window.__mapleWidgetTick = function(nativeMarker) {
     try {
       const pip = getPiP();
       if (pip !== currentPiP) disconnect();
+      window.__mapleCheckFinalization?.(pip && pip === currentPiP && windowMarker === nativeMarker ? pip : null);
       const doc = pip?.document;
       if (!doc || doc.readyState === 'loading' || !doc.querySelector(SEL.panel)) {
         disconnect();
@@ -324,7 +406,8 @@ public sealed class WidgetDataProbe
       if (currentPiP) log('读取 PiP 文档失败: ' + e.message);
       disconnect();
     }
-  }, 1000);
+  };
+  window.documentPictureInPicture?.addEventListener?.('enter', () => window.__mapleWidgetTick(null));
 })();
 ";
 }
