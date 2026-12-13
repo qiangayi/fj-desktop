@@ -40,6 +40,7 @@ public sealed class NativeBridge : IDisposable
     private long _nextSharedFrame;
     private long _awaitingSharedFrame;
     private long _sharedFrameSentAt;
+    private bool _awaitingRgba;
     private int _ocrServed;
     private readonly Widget.WidgetDataProbe _widgetProbe;
     private readonly DispatcherTimer _widgetVisibilityTimer;
@@ -81,6 +82,7 @@ public sealed class NativeBridge : IDisposable
         _dispatcher = Dispatcher.CurrentDispatcher;
         _capture = new ScreenCapture();
         _capture.FrameAvailable += OnFrame;
+        _capture.RgbaAvailable += OnRgbaFrame;
         _capture.CaptureFailed += OnCaptureFailed;
 
         _core.WebMessageReceived += OnWebMessage;
@@ -216,11 +218,18 @@ public sealed class NativeBridge : IDisposable
             case "sharedFrameDone":
                 if (IsCaptureSite(e.Source) && msg.TryGetProperty("id", out var id) &&
                     id.ValueKind == JsonValueKind.Number && id.TryGetInt64(out var frameId) &&
-                    frameId == _awaitingSharedFrame)
+                    frameId != 0 && frameId == _awaitingSharedFrame)
                 {
                     _awaitingSharedFrame = 0;
                     if (!msg.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)
-                        _sharedFrames = false;
+                    {
+                        if (_awaitingRgba)
+                        {
+                            _capture.RequestRgba = false;
+                            BridgeLog.Write("网页绘制 RGBA 失败，下一帧改用 PNG");
+                        }
+                        else _sharedFrames = false;
+                    }
                 }
                 break;
             case "listWindows":
@@ -532,6 +541,7 @@ public sealed class NativeBridge : IDisposable
         _sharedFrames = false;
         _awaitingSharedFrame = 0;
         _capture.Stop();
+        _capture.RequestRgba = false;
     }
 
     private void HandleStart(string captureId, bool sharedFrames)
@@ -555,6 +565,8 @@ public sealed class NativeBridge : IDisposable
 
             BridgeLog.Write($"  -> 启动截屏 hwnd=0x{window.Handle.ToInt64():X} title=\"{window.Title}\"");
             _sharedFrames = sharedFrames;
+            _capture.RequestRgba = sharedFrames && !SaveDiagnosticImages &&
+                Environment.GetEnvironmentVariable("MAPLELOG_RGBA_FRAMES") == "1";
             _captureId = captureId;
             _capture.Start(window);
             Reply(new { type = "captureStarted", captureId, ok = true });
@@ -572,7 +584,11 @@ public sealed class NativeBridge : IDisposable
         uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort &&
         uri.IdnHost.Equals("fj.need.run", StringComparison.OrdinalIgnoreCase);
 
-    private async void OnFrame(byte[] buffer, int length)
+    private void OnFrame(byte[] buffer, int length) => QueueFrame(buffer, length, null);
+
+    private void OnRgbaFrame(RustCapture rust) => QueueFrame(null, 0, rust);
+
+    private async void QueueFrame(byte[]? buffer, int length, RustCapture? rust)
     {
         var captureId = _captureId;
         if (_disposed || captureId == null || Interlocked.CompareExchange(ref _postPending, 1, 0) != 0) return;
@@ -580,14 +596,28 @@ public sealed class NativeBridge : IDisposable
         byte[]? copy = null;
         try
         {
-            // GDI 会重用抓帧缓冲区，异步派发前先保存这一帧。
+            int width = 0, height = 0;
+            if (rust != null)
+            {
+                width = checked((int)rust.Width);
+                height = checked((int)rust.Height);
+                length = checked(width * height * 4);
+                if (length == 0) return;
+            }
+            // 派发前同步取走像素。RGBA 直接从 Rust 写入池化数组，不分配整帧托管数组。
             copy = ArrayPool<byte>.Shared.Rent(length);
-            buffer.AsSpan(0, length).CopyTo(copy);
-            await _dispatcher.InvokeAsync(() => PostFrame(copy, length, captureId), DispatcherPriority.Background);
+            if (rust != null)
+            {
+                if (!rust.TryCopyRgba(copy, length)) return;
+            }
+            else buffer.AsSpan(0, length).CopyTo(copy);
+            await _dispatcher.InvokeAsync(() => PostFrame(copy, length, captureId, width, height),
+                DispatcherPriority.Background);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
+            if (rust != null && captureId == _captureId) _capture.RequestRgba = false;
             BridgeLog.Write("推帧失败: " + ex.Message);
         }
         finally
@@ -597,14 +627,17 @@ public sealed class NativeBridge : IDisposable
         }
     }
 
-    private void PostFrame(byte[] buffer, int length, string captureId)
+    private void PostFrame(byte[] buffer, int length, string captureId, int width, int height)
     {
         if (_disposed || captureId != _captureId || !IsCaptureSite(_core.Source)) return;
+        var rgba = width > 0;
+        if (rgba && !_capture.RequestRgba) return;
         if (_awaitingSharedFrame != 0)
         {
             if (Environment.TickCount64 - _sharedFrameSentAt < 2000) return;
             _awaitingSharedFrame = 0;
             _sharedFrames = false;
+            _capture.RequestRgba = false;
             BridgeLog.Write("共享帧等待超时，回退 Base64 传输");
         }
 
@@ -615,20 +648,28 @@ public sealed class NativeBridge : IDisposable
                 using var shared = _core.Environment.CreateSharedBuffer((ulong)length);
                 using (var stream = shared.OpenStream()) stream.Write(buffer, 0, length);
                 var frameId = ++_nextSharedFrame;
-                var metadata = JsonSerializer.Serialize(new { type = "captureFrame", id = frameId, captureId });
+                var metadata = JsonSerializer.Serialize(new
+                {
+                    type = "captureFrame", id = frameId, captureId,
+                    format = rgba ? "rgba" : "png", width, height
+                });
                 _core.PostSharedBufferToScript(shared, CoreWebView2SharedBufferAccess.ReadOnly, metadata);
                 _awaitingSharedFrame = frameId;
+                _awaitingRgba = rgba;
                 _sharedFrameSentAt = Environment.TickCount64;
             }
             catch (Exception ex)
             {
                 _sharedFrames = false;
+                _capture.RequestRgba = false;
                 BridgeLog.Write("共享帧不可用，回退 Base64 传输: " + ex.Message);
             }
         }
 
         if (!_sharedFrames)
         {
+            // Base64 通道只认 PNG，跳过已经在途的原始帧。
+            if (rgba) return;
             var prefix = "{\"type\":\"frame\",\"captureId\":" + JsonSerializer.Serialize(captureId) + ",\"data\":\"";
             const string suffix = "\"}";
             var encodedLength = ((length + 2) / 3) * 4;
@@ -645,11 +686,11 @@ public sealed class NativeBridge : IDisposable
         _frameCount++;
         if (_frameCount == 1 || _frameCount % 40 == 0)
         {
-            var (w, h) = PngSize(buffer);
-            BridgeLog.Write($"已推送 {_frameCount} 帧，当前 {w}x{h}，PNG {length} 字节，{(_sharedFrames ? "共享内存" : "Base64")}");
+            var (w, h) = rgba ? (width, height) : PngSize(buffer);
+            BridgeLog.Write($"已推送 {_frameCount} 帧，当前 {w}x{h}，{(rgba ? "RGBA" : "PNG")} {length} 字节，{(_sharedFrames ? "共享内存" : "Base64")}");
         }
 
-        if (SaveDiagnosticImages && (_frameCount <= 3 || _frameCount % 60 == 0))
+        if (!rgba && SaveDiagnosticImages && (_frameCount <= 3 || _frameCount % 60 == 0))
         {
             try
             {
@@ -1018,44 +1059,44 @@ public sealed class NativeBridge : IDisposable
     }
   }
 
-  async function drawFrame(session, blob) {
-    const bmp = await createImageBitmap(blob);
-    try {
-      if (capture !== session) return;
-      const canvas = session.canvas;
-      if (canvas.width !== bmp.width) canvas.width = bmp.width;
-      if (canvas.height !== bmp.height) canvas.height = bmp.height;
-      canvas.getContext('2d').drawImage(bmp, 0, 0);
-      if (session.stream) return;
+  function drawFrame(session, source) {
+    if (capture !== session) return;
+    const canvas = session.canvas;
+    if (canvas.width !== source.width) canvas.width = source.width;
+    if (canvas.height !== source.height) canvas.height = source.height;
+    const ctx = canvas.getContext('2d');
+    if (source instanceof ImageData) ctx.putImageData(source, 0, 0);
+    else ctx.drawImage(source, 0, 0);
+    if (session.stream) return;
 
-      session.stream = canvas.captureStream(4);
-      const track = session.stream.getVideoTracks()[0];
-      const stopTrack = track.stop.bind(track);
-      track.stop = function() {
-        stopTrack();
-        endCapture(session, '截屏已停止');
-      };
-      track.addEventListener('ended', () => endCapture(session, '截屏已结束'), {once:true});
-      const getSettings = track.getSettings.bind(track);
-      track.getSettings = function() {
-        const settings = getSettings();
-        settings.displaySurface = 'window';
-        settings.logicalSurface = true;
-        settings.cursor = 'never';
-        return settings;
-      };
-      try { Object.defineProperty(track, 'label', {get: () => 'window:0', configurable:true}); } catch(e) {}
-      window.__mapleStream = session.stream;
-      clearTimeout(session.timer);
-      session.resolve(session.stream);
-    } finally {
-      bmp.close();
-    }
+    session.stream = canvas.captureStream(4);
+    const track = session.stream.getVideoTracks()[0];
+    const stopTrack = track.stop.bind(track);
+    track.stop = function() {
+      stopTrack();
+      endCapture(session, '截屏已停止');
+    };
+    track.addEventListener('ended', () => endCapture(session, '截屏已结束'), {once:true});
+    const getSettings = track.getSettings.bind(track);
+    track.getSettings = function() {
+      const settings = getSettings();
+      settings.displaySurface = 'window';
+      settings.logicalSurface = true;
+      settings.cursor = 'never';
+      return settings;
+    };
+    try { Object.defineProperty(track, 'label', {get: () => 'window:0', configurable:true}); } catch(e) {}
+    window.__mapleStream = session.stream;
+    clearTimeout(session.timer);
+    session.resolve(session.stream);
   }
 
   async function consumeFrame(session, blob) {
     session.decoding = true;
-    try { await drawFrame(session, blob); }
+    try {
+      const bitmap = await createImageBitmap(blob);
+      try { drawFrame(session, bitmap); } finally { bitmap.close(); }
+    }
     finally { session.decoding = false; }
   }
 
@@ -1106,8 +1147,18 @@ public sealed class NativeBridge : IDisposable
           const buffer = e.getBuffer();
           let blob;
           try {
-            if (session?.id === data.captureId && !session.decoding)
-              blob = new Blob([buffer], {type:'image/png'});
+            if (session?.id === data.captureId && !session.decoding) {
+              if (data.format === 'rgba') {
+                const {width, height} = data;
+                if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
+                    width <= 0 || height <= 0 || width * height * 4 !== buffer.byteLength)
+                  throw new Error('RGBA 尺寸错误');
+                // 在 releaseBuffer 之前同步绘制，不把共享内存视图留给异步任务。
+                drawFrame(session, new ImageData(new Uint8ClampedArray(buffer), width, height));
+              } else {
+                blob = new Blob([buffer], {type:'image/png'});
+              }
+            }
           }
           finally { window.chrome.webview.releaseBuffer(buffer); }
           if (blob) await consumeFrame(session, blob);

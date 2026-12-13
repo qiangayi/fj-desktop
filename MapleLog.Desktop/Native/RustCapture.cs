@@ -6,7 +6,7 @@ namespace MapleLog.Desktop.Native;
 /// <summary>
 /// Rust WGC 截屏模块的 P/Invoke 包装。
 ///
-/// 能力：后台截取指定窗口（不要求前台、不怕遮挡），输出 PNG 字节。
+/// 能力：后台截取指定窗口（不要求前台、不怕遮挡），默认输出 PNG，可选 RGBA8。
 /// 模块：maplelog_capture.dll（Rust cdylib，由 MapleLog.Rust\MapleLog.Capture 编译）。
 ///
 /// 生命周期：
@@ -25,6 +25,12 @@ public sealed class RustCapture : IDisposable
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr ml_capture_frame(IntPtr ctx, out uint len);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void ml_capture_set_rgba(IntPtr ctx, uint enabled);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint ml_capture_read_rgba(IntPtr ctx, [Out] byte[] buffer, uint len);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     private static extern void ml_capture_free(IntPtr ptr, uint len);
@@ -64,6 +70,22 @@ public sealed class RustCapture : IDisposable
         _ctx = ml_capture_start(hwnd, (uint)Math.Max(50, intervalMs));
         return _ctx != IntPtr.Zero;
     }
+
+    // 只在抓帧线程调用。旧 DLL 没有此入口，保持原来的 PNG 通路。
+    internal bool TrySetRgba(bool enabled)
+    {
+        if (_ctx == IntPtr.Zero) return false;
+        try
+        {
+            ml_capture_set_rgba(_ctx, enabled ? 1u : 0u);
+            return true;
+        }
+        catch (EntryPointNotFoundException) { return false; }
+    }
+
+    internal bool TryCopyRgba(byte[] buffer, int length) =>
+        _ctx != IntPtr.Zero && length > 0 && length <= buffer.Length &&
+        ml_capture_read_rgba(_ctx, buffer, (uint)length) == 1;
 
     /// <summary>取最新一帧 PNG；无新帧返回 null。</summary>
     public byte[]? TryGetFrame()

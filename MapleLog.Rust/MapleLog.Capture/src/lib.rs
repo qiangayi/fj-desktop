@@ -1,7 +1,7 @@
 // 枫记 WGC 截屏模块
 //
 // 对外导出 C ABI，供 C# P/Invoke 调用。
-// 核心能力：后台截取指定窗口（不要求窗口在前台），编码为 PNG。
+// 默认输出 PNG。可选的 RGBA8 路径保留完整画幅，不经过图片编解码。
 //
 // C# 侧用法：
 //   let h = ml_capture_start(hwnd);
@@ -37,11 +37,28 @@ use windows::Win32::System::WinRT::{RoGetActivationFactory, RoInitialize, RO_INI
 
 // ==================== 句柄与状态 ====================
 
+enum Output {
+    Png(Option<Vec<u8>>),
+    Rgba { pixels: Vec<u8>, ready: bool },
+}
+
+impl Output {
+    fn read_rgba(&mut self, dest: &mut [u8]) -> bool {
+        if let Self::Rgba { pixels, ready } = self {
+            if *ready && pixels.len() == dest.len() {
+                dest.copy_from_slice(pixels);
+                *ready = false;
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub struct CaptureContext {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    /// 最新一帧 PNG（后台线程写入，C# 侧读取后取走）
-    latest: Arc<parking_lot::Mutex<Option<Vec<u8>>>>,
+    latest: Arc<parking_lot::Mutex<Output>>,
     /// 最近一次错误信息（UTF-8）
     last_error: Arc<parking_lot::Mutex<Option<String>>>,
     /// 截取的帧数
@@ -61,7 +78,7 @@ pub extern "C" fn ml_capture_start(hwnd: isize, interval_ms: u32) -> *mut Captur
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let latest = Arc::new(parking_lot::Mutex::new(None));
+    let latest = Arc::new(parking_lot::Mutex::new(Output::Png(None)));
     let last_error = Arc::new(parking_lot::Mutex::new(None));
     let frame_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let width = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -99,6 +116,30 @@ pub extern "C" fn ml_capture_start(hwnd: isize, interval_ms: u32) -> *mut Captur
     Box::into_raw(ctx)
 }
 
+/// 切换时丢弃旧格式的待发送帧。旧版调用方无需调用，仍然读取 PNG。
+#[no_mangle]
+pub extern "C" fn ml_capture_set_rgba(ctx: *mut CaptureContext, enabled: u32) {
+    if ctx.is_null() { return; }
+    let ctx = unsafe { &*ctx };
+    *ctx.latest.lock() = if enabled != 0 {
+        Output::Rgba { pixels: Vec::new(), ready: false }
+    } else {
+        Output::Png(None)
+    };
+}
+
+/// # Safety
+/// ctx 必须保持有效，dest 指向由调用方提供的 len 字节可写空间。
+#[no_mangle]
+pub unsafe extern "C" fn ml_capture_read_rgba(
+    ctx: *mut CaptureContext, dest: *mut u8, len: u32,
+) -> u32 {
+    if ctx.is_null() || dest.is_null() || len == 0 { return 0; }
+    let ctx = unsafe { &*ctx };
+    let pixels = unsafe { slice::from_raw_parts_mut(dest, len as usize) };
+    ctx.latest.lock().read_rgba(pixels) as u32
+}
+
 /// 取最新一帧 PNG。返回字节指针（需调用 ml_capture_free 释放），长度写入 out_len。
 /// 无新帧时返回 null。
 #[no_mangle]
@@ -113,7 +154,10 @@ pub extern "C" fn ml_capture_frame(
 
     let data = {
         let mut guard = ctx.latest.lock();
-        guard.take()
+        match &mut *guard {
+            Output::Png(frame) => frame.take(),
+            Output::Rgba { .. } => None,
+        }
     };
 
     match data {
@@ -226,7 +270,7 @@ fn capture_loop(
     hwnd: HWND,
     interval_ms: u32,
     stop: Arc<AtomicBool>,
-    latest: Arc<parking_lot::Mutex<Option<Vec<u8>>>>,
+    latest: Arc<parking_lot::Mutex<Output>>,
     last_error: Arc<parking_lot::Mutex<Option<String>>>,
     frame_count: Arc<std::sync::atomic::AtomicU64>,
     width: Arc<std::sync::atomic::AtomicU32>,
@@ -351,7 +395,7 @@ fn capture_loop(
 
         let w = size.Width as usize;
         let h = size.Height as usize;
-        let mut rgba = vec![0; w * h * 4];
+        let mut rgba = Vec::new();
         while !stop.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(interval_ms as u64));
 
@@ -384,12 +428,24 @@ fn capture_loop(
 
             let stride = mapped.RowPitch as usize;
             let raw = slice::from_raw_parts(mapped.pData as *const u8, stride * h);
+            // RGBA 直接写入复用的最近帧。PNG 编码耗时较长，在锁外执行。
+            if let Output::Rgba { pixels, ready } = &mut *latest.lock() {
+                pixels.resize(w * h * 4, 0);
+                copy_bgra_to_rgba(raw, stride, w * 4, pixels);
+                context.Unmap(&staging, 0);
+                *ready = true;
+                frame_count.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            rgba.resize(w * h * 4, 0);
             copy_bgra_to_rgba(raw, stride, w * 4, &mut rgba);
             context.Unmap(&staging, 0);
 
             if let Some(bytes) = encode_png(&rgba, w as u32, h as u32) {
-                *latest.lock() = Some(bytes);
-                frame_count.fetch_add(1, Ordering::Relaxed);
+                if let Output::Png(frame) = &mut *latest.lock() {
+                    *frame = Some(bytes);
+                    frame_count.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -414,7 +470,18 @@ fn encode_png(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_bgra_to_rgba, encode_png};
+    use super::{copy_bgra_to_rgba, encode_png, Output};
+
+    #[test]
+    fn rgba_requires_exact_size_and_is_consumed_once() {
+        let mut output = Output::Rgba { pixels: vec![12, 34, 56, 255], ready: true };
+        let mut buf = [0; 4];
+        assert!(!output.read_rgba(&mut buf[..3]));
+        assert!(output.read_rgba(&mut buf));
+        assert_eq!(buf, [12, 34, 56, 255]);
+        assert!(!output.read_rgba(&mut buf));
+        assert!(!Output::Png(Some(buf.to_vec())).read_rgba(&mut buf));
+    }
 
     #[test]
     fn png_preserves_pixels_with_padded_capture_rows() {
@@ -426,6 +493,7 @@ mod tests {
         copy_bgra_to_rgba(&bgra, 12, 8, &mut rgba);
         let png = encode_png(&rgba, 2, 2).unwrap();
         let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(decoded.as_raw(), &rgba);
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(decoded.as_raw(), &[1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]);
     }
