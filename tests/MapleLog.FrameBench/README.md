@@ -13,6 +13,7 @@ $manifest = 'MapleLog.Rust/MapleLog.Capture/Cargo.toml'
 cargo test --locked --release --manifest-path $manifest
 cargo build --locked --release --manifest-path $manifest
 dotnet build tests/MapleLog.FrameBench -c Debug
+dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --settings
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --ocr
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --rates
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build
@@ -21,12 +22,13 @@ dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --reverse
 
 需在可用的交互式 Windows 桌面运行。基准程序创建独立的临时配置、日志和 WebView2 目录，拦截页面请求并返回本地测试页。测试源为固定随机纹理和彩色方格，右下角 40 × 40 像素定时翻转。测试窗口位于底层，不激活且鼠标穿透，桌面合成透明度为 1/255。完全移出屏幕可能使 Windows 跳过绘制，导致黑帧和失真的 PNG 耗时。
 
+- `--settings` 在独立临时目录中打开离屏 WPF 设置窗口，检查默认值、诊断模式切换、保存与取消、重启生效、环境变量覆盖、损坏配置和写入失败。可追加 `--preview <文件路径.png>` 导出设置窗口的实际渲染图。此项不启动网页或采集游戏画面。
 - `--ocr` 使用本地测试页和两张合成数字图。检查网页初始化时能获取字典、原生模型按需加载、两次并发请求只加载一次且各自收到正确结果。可另建临时副本，保留字典并用无效的模型文件模拟启动失败，在副本中运行 `MapleLog.FrameBench.exe --ocr --expect-fallback`。测试 Worker 只检查回退时是否收到初始化和原图，不执行网页模型推理。
 - `--rates` 单独检查首次使用的中档、手动切换后的设置保留，以及同一视频流内的调速。通过网页发回的绘制确认时间计算实际送达频率，覆盖每秒 0.5、8、1、0.25、4 帧。
 - 传输格式对照显式请求每秒 2 帧，保持旧基准的采集频率。默认按 PNG、RGBA、RGBA、PNG 顺序启停，`--reverse` 交换顺序。每段预热 4 帧，随后测量 24 帧。使用 `--quick` 可缩短到 3 帧做功能检查。
 - 每段结束检查视频流播放和分辨率。将 Canvas 读回，仅屏蔽右下角变化区域，与源图独立计算的 SHA-256 比对。最后强制一次 RGBA 绘制失败，检查自动回退后的视频流和像素。
 - CPU 时间合计测试进程和该配置下的 WebView2 进程，包含测试源开销。网页时间从收到共享缓冲区事件算到画布绘制调用返回，包含 PNG 解码，不含 GPU 最终呈现。私有内存在每段测量起止时取样。
-- 除 `--ocr` 外，基准程序只测试传帧，默认设置下还会检查原生模型未被提前加载。测试页不创建业务记录，也不测真实游戏帧率、GPU 占用及长时间运行的内存变化。
+- 传帧基准和 `--rates` 在默认设置下还会检查原生模型未被提前加载。测试页不创建业务记录，也不测真实游戏帧率、GPU 占用及长时间运行的内存变化。
 
 ## 2026-12-13 软件渲染与原生 OCR 按需加载对照
 

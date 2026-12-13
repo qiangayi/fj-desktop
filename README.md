@@ -10,6 +10,22 @@
 
 窗口设置和 WebView2 历史记录保存在 `%LocalAppData%\MapleLog.Desktop`。从新版本启动时会继续使用这个数据目录。
 
+## 桌面端设置（开发分支）
+
+在顶部「选定游戏窗口」右侧点击「设置」，打开原生 WPF 窗口。「保存设置」后下次启动生效，当前采集不受影响。「恢复默认」只重置窗口中的选项，点击「取消」或按 Esc 可以放弃本次修改。网页的「识别性能」仍然负责调整采集频率。
+
+| 选项 | 默认值 | 作用 | 环境变量 |
+| --- | --- | --- | --- |
+| 网页硬件加速 | 关 | 关闭时请求 WebView2 软件渲染，开启时使用 WebView2 默认渲染 | `MAPLELOG_WEBVIEW2_GPU` |
+| 截图传输格式 | RGBA | 保留完整画面，兼容性问题可选 PNG | `MAPLELOG_RGBA_FRAMES` |
+| 原生 OCR 按需加载 | 开 | 首次识别时加载，关闭后启动时预加载 | `MAPLELOG_LAZY_NATIVE_OCR` |
+| 网页 OCR 按需加载 | 开 | 支持的网页模型在需要回退时加载，关闭后由网页自行初始化 | `MAPLELOG_LAZY_BROWSER_OCR` |
+| 保存诊断图片 | 关 | 临时使用 PNG 采样，关闭后恢复原来的传输格式 | `MAPLELOG_SAVE_DIAGNOSTIC_IMAGES` |
+
+个人设置保存在 `%LocalAppData%\MapleLog.Desktop\desktop-options.json`，与记录游戏窗口的 `settings.json` 分开。启动时环境变量 `1` 或 `0` 优先于个人设置，分别代表开或关（传输格式分别代表 RGBA 和 PNG），不会改写个人设置。
+
+诊断图片可能包含游戏内聊天等信息。启用后会在同一数据目录中更新 `last-frame.png` 并将前几张识别样本写入 `ocr-samples`。关闭并重启后停止保存，已保存的图片会保留。
+
 ## 开发与发布
 
 [《方案-枫记桌面端》第 16 节「本机发布规范」](方案-枫记桌面端.md#16-本机发布规范)记录了当前正式构建、发布包、构建命令和核对步骤。默认开发输出在 `MapleLog.Desktop/bin/Debug` 或 `MapleLog.Desktop/bin/Release`。

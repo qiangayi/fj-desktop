@@ -28,6 +28,7 @@ public sealed class NativeBridge : IDisposable
     private readonly Window _owner;
     private readonly ScreenCapture _capture;
     private readonly SettingsStore _settings;
+    private readonly DesktopOptions _options;
     private readonly Dispatcher _dispatcher;
     private readonly object _ocrUseLock = new();
     private static readonly string ModelDir = Path.Combine(AppContext.BaseDirectory, "Models");
@@ -57,10 +58,6 @@ public sealed class NativeBridge : IDisposable
     private readonly object _ocrQueueLock = new();
     private readonly LinkedList<OcrJob> _ocrQueue = new();
 
-    private static readonly bool SaveDiagnosticImages =
-        Environment.GetEnvironmentVariable("MAPLELOG_SAVE_DIAGNOSTIC_IMAGES") == "1";
-    private static readonly bool UseLazyBrowserOcr =
-        Environment.GetEnvironmentVariable("MAPLELOG_LAZY_BROWSER_OCR") != "0";
     /// <summary>启用截图诊断时，保存最近一张采样帧的位置。</summary>
     private static readonly string DebugFramePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -80,6 +77,7 @@ public sealed class NativeBridge : IDisposable
         _core = core;
         _owner = owner;
         _settings = settings;
+        _options = settings.ActiveOptions;
         _dispatcher = Dispatcher.CurrentDispatcher;
         _capture = new ScreenCapture();
         _capture.FrameAvailable += OnFrame;
@@ -105,7 +103,7 @@ public sealed class NativeBridge : IDisposable
             BridgeLog.Write($"  已存选择: 0x{sw.Handle.ToInt64():X} \"{sw.Title}\" [{sw.ProcessName}]");
         }
 
-        if (Environment.GetEnvironmentVariable("MAPLELOG_LAZY_NATIVE_OCR") == "0")
+        if (!_options.LazyNativeOcr)
         {
             _ = Task.Run(() =>
             {
@@ -119,7 +117,7 @@ public sealed class NativeBridge : IDisposable
     /// <summary>在文档创建时注入桥接脚本。返回 Task 以便 await，避免 UI 线程死锁。</summary>
     public async Task InjectScriptAsync()
     {
-        var script = UseLazyBrowserOcr
+        var script = _options.LazyBrowserOcr
             ? BridgeScript.Replace("const lazyBrowserOcr = false;", "const lazyBrowserOcr = true;", StringComparison.Ordinal)
             : BridgeScript;
         await _core.AddScriptToExecuteOnDocumentCreatedAsync(script);
@@ -284,7 +282,7 @@ public sealed class NativeBridge : IDisposable
                 if (IsCaptureSite(e.Source)) HandleOcrRequest(msg);
                 break;
             case "ocrInitProbe":
-                if (UseLazyBrowserOcr && IsCaptureSite(e.Source) &&
+                if (_options.LazyBrowserOcr && IsCaptureSite(e.Source) &&
                     msg.TryGetProperty("id", out var probeId) && probeId.ValueKind == JsonValueKind.String)
                 {
                     _ = ReplyOcrInitAsync(probeId.GetString()!);
@@ -579,8 +577,7 @@ public sealed class NativeBridge : IDisposable
 
             BridgeLog.Write($"  -> 启动截屏 hwnd=0x{window.Handle.ToInt64():X} title=\"{window.Title}\"");
             _sharedFrames = sharedFrames;
-            _capture.RequestRgba = sharedFrames && !SaveDiagnosticImages &&
-                Environment.GetEnvironmentVariable("MAPLELOG_RGBA_FRAMES") != "0";
+            _capture.RequestRgba = sharedFrames && _settings.ActiveOptions.UseRgba;
             _captureId = captureId;
             _capture.SetFrameRate(fps);
             _capture.Start(window);
@@ -705,7 +702,7 @@ public sealed class NativeBridge : IDisposable
             BridgeLog.Write($"已推送 {_frameCount} 帧，当前 {w}x{h}，{(rgba ? "RGBA" : "PNG")} {length} 字节，{(_sharedFrames ? "共享内存" : "Base64")}");
         }
 
-        if (!rgba && SaveDiagnosticImages && (_frameCount <= 3 || _frameCount % 60 == 0))
+        if (!rgba && _options.SaveDiagnosticImages && (_frameCount <= 3 || _frameCount % 60 == 0))
         {
             try
             {
@@ -892,7 +889,7 @@ public sealed class NativeBridge : IDisposable
                     var joined = string.Join(" | ", items.Select(x => $"{x.Text}({x.Score:F2})").Take(8));
                     BridgeLog.Write($"    识别 {w}x{h} -> {joined}");
                     // 前 3 次把图片落盘，便于人工核对
-                    if (SaveDiagnosticImages && _ocrServed <= 3)
+                    if (_options.SaveDiagnosticImages && _ocrServed <= 3)
                     {
                         try
                         {
