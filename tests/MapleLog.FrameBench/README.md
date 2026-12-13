@@ -1,6 +1,6 @@
 # 完整画面传输对照测试
 
-此分支保留网页的识别位置、校准和预处理。默认使用 PNG。开启实验后，Rust 从 WGC 纹理读取整帧，按实际行距转换为不透明的 RGBA8 像素。桌面端通过池化数组将数据复制到 WebView2 的只读共享缓冲区。网页同步执行 `putImageData` 后就释放缓冲区，仍然用原尺寸的 Canvas 和视频流。
+0.1.1 默认使用 RGBA，保留网页的识别位置、校准和预处理。Rust 从 WGC 纹理读取整帧，按实际行距转换为不透明的 RGBA8 像素。桌面端通过池化数组将数据复制到 WebView2 的只读共享缓冲区。网页同步执行 `putImageData` 后就释放缓冲区，仍然用原尺寸的 Canvas 和视频流。
 
 开启截图诊断、使用旧截屏 DLL、没有共享缓冲区或使用 GDI 时继续发送 PNG。RGBA 绘制失败后下一帧改用 PNG。共享内存异常或应答超时会切回 PNG 的 Base64 通道。OCR 小图回传逻辑保持原样。
 
@@ -43,16 +43,16 @@ Windows x64，24 个逻辑处理器，WebView2 158.0.4370.61，桌面端 Debug �
 
 所有段末的画布校验与源图一致，SHA-256 为 `210d2341ff5ae90dae869e925b71d699a28d50f0735293582a18dfb492cca80c`。两次强制绘制失败均恢复了 PNG，视频流继续播放并通过相同校验。仍需在实际游戏中比较帧时间、GPU 负载、长时间内存和 OCR 读数。
 
-## 手动启动开发版
+## 手动切换到 PNG 对照组
 
-完成上述构建后，可用 PowerShell 单独启动开发版。环境变量只传给该进程，不修改系统设置。
+完成上述构建后，可用 PowerShell 单独启动使用 PNG 的开发版。环境变量只传给该进程，不修改系统设置。
 
 ```powershell
 $exe = Resolve-Path 'MapleLog.Desktop/bin/Debug/net11.0-windows10.0.19041.0/MapleLog.Desktop.exe'
 $start = [System.Diagnostics.ProcessStartInfo]::new($exe.Path)
 $start.UseShellExecute = $false
-$start.Environment['MAPLELOG_RGBA_FRAMES'] = '1'
+$start.Environment['MAPLELOG_RGBA_FRAMES'] = '0'
 [System.Diagnostics.Process]::Start($start)
 ```
 
-手动运行桌面端会使用平时的个人数据目录，运行前先关闭其他实例。连接游戏后可在 `%LocalAppData%\MapleLog.Desktop\bridge.log` 中核对 `RGBA` 和 `共享内存`。不设置开关或改为 `0` 即恢复 PNG。
+手动运行桌面端会使用平时的个人数据目录，运行前先关闭其他实例。连接游戏后可在 `%LocalAppData%\MapleLog.Desktop\bridge.log` 中核对传输格式。默认启动时应看到 `RGBA` 和 `共享内存`，以上对照组应看到 `PNG`。

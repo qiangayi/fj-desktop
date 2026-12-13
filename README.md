@@ -14,6 +14,6 @@
 
 [《方案-枫记桌面端》第 16 节「本机发布规范」](方案-枫记桌面端.md#16-本机发布规范)记录了当前正式构建、发布包、构建命令和核对步骤。默认开发输出在 `MapleLog.Desktop/bin/Debug` 或 `MapleLog.Desktop/bin/Release`。
 
-## 完整画面传输实验
+## 完整画面传输
 
-`test/rgba-frames` 分支默认仍使用 PNG。通过 `MAPLELOG_RGBA_FRAMES=1` 可以在开发版启用 RGBA 共享内存传帧。两种模式都保留完整画面，网页继续管理校准和识别区域。见[对照测试和启动方式](tests/MapleLog.FrameBench/README.md)。
+从 0.1.1 起，桌面端默认通过共享内存传输完整的 RGBA 画面，网页继续管理校准和识别区域。无法使用 RGBA 时自动回退到 PNG。如需手动切回 PNG，可在启动时设置 `MAPLELOG_RGBA_FRAMES=0`。见[对照测试和启动方式](tests/MapleLog.FrameBench/README.md)。

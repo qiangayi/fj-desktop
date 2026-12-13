@@ -566,7 +566,7 @@ public sealed class NativeBridge : IDisposable
             BridgeLog.Write($"  -> 启动截屏 hwnd=0x{window.Handle.ToInt64():X} title=\"{window.Title}\"");
             _sharedFrames = sharedFrames;
             _capture.RequestRgba = sharedFrames && !SaveDiagnosticImages &&
-                Environment.GetEnvironmentVariable("MAPLELOG_RGBA_FRAMES") == "1";
+                Environment.GetEnvironmentVariable("MAPLELOG_RGBA_FRAMES") != "0";
             _captureId = captureId;
             _capture.Start(window);
             Reply(new { type = "captureStarted", captureId, ok = true });

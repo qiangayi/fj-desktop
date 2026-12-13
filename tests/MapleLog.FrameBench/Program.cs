@@ -171,7 +171,8 @@ internal static class Program
 
     private static async Task<string> Measure(CoreWebView2 core, CoreWebView2Environment env, string mode, int count)
     {
-        Environment.SetEnvironmentVariable("MAPLELOG_RGBA_FRAMES", mode == "png" ? "0" : "1");
+        // RGBA 组和故障注入组使用正式版的默认设置，只有 PNG 对照组显式关闭。
+        Environment.SetEnvironmentVariable("MAPLELOG_RGBA_FRAMES", mode == "png" ? "0" : null);
         var watch = new Stopwatch();
         var complete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int frames = 0, rejected = 0;
