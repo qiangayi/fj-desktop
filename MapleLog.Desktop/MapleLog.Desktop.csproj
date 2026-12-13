@@ -14,7 +14,7 @@
     <!-- 应用图标（任务栏/资源管理器/exe） -->
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <Title>枫记桌面端</Title>
-    <Version>0.1.1</Version>
+    <Version>0.1.2</Version>
     <!-- 本机只装了 .NET 11 SDK；运行时用 net9 目标需对应运行时，本地 dev 用 net11 更稳 -->
   </PropertyGroup>
 
