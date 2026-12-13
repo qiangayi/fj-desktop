@@ -12,7 +12,7 @@ namespace MapleLog.Desktop.Bridge;
 public static class BridgeLog
 {
     private static readonly object Gate = new();
-    private static readonly string LogPath = Path.Combine(
+    internal static string LogPath { get; set; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "MapleLog.Desktop", "bridge.log");
 

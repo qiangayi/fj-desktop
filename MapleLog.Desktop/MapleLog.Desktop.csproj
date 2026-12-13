@@ -19,6 +19,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="MapleLog.FrameBench" />
     <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3296.44" />
     <!-- 路线 Y：纯 Win32 PrintWindow + GDI 截屏，无需 SharpDX / WinRT / WGC 互操作包。 -->
