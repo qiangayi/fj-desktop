@@ -25,6 +25,12 @@ namespace MapleLog.Desktop.Native;
 /// </summary>
 public sealed class OcrEngine : IDisposable
 {
+    private const string Detector = "PP-OCRv6_small_det.inference.onnx";
+    private const string Recognizer = "PP-OCRv6_small_rec.inference.onnx";
+
+    internal static bool HasModels(string directory) =>
+        File.Exists(Path.Combine(directory, Detector)) && File.Exists(Path.Combine(directory, Recognizer));
+
     private const float DetThresh = 0.2f;
     private const float BoxThresh = 0.45f;
     private const float UnclipRatio = 1.4f;
@@ -47,8 +53,8 @@ public sealed class OcrEngine : IDisposable
     {
         try
         {
-            var detOnnx = Path.Combine(modelDir, "PP-OCRv6_small_det.inference.onnx");
-            var recOnnx = Path.Combine(modelDir, "PP-OCRv6_small_rec.inference.onnx");
+            var detOnnx = Path.Combine(modelDir, Detector);
+            var recOnnx = Path.Combine(modelDir, Recognizer);
             var recYml = Path.Combine(modelDir, "PP-OCRv6_small_rec.inference.yml");
 
             if (!File.Exists(detOnnx)) throw new FileNotFoundException("缺少检测模型", detOnnx);

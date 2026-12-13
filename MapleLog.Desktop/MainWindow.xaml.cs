@@ -33,6 +33,19 @@ public partial class MainWindow : Window
         RefreshWindowList(openDropDown: false);
     }
 
+    // 只配置本程序的 WebView2，不影响系统浏览器、WGC 和 DirectML。
+    internal static bool UseWebViewGpu =>
+        Environment.GetEnvironmentVariable("MAPLELOG_WEBVIEW2_GPU") == "1";
+
+    internal static Task<CoreWebView2Environment> CreateWebViewEnvironmentAsync(string directory)
+    {
+        var options = UseWebViewGpu ? null : new CoreWebView2EnvironmentOptions
+        {
+            AdditionalBrowserArguments = "--disable-gpu"
+        };
+        return CoreWebView2Environment.CreateAsync(userDataFolder: directory, options: options);
+    }
+
     private async void WebView_Loaded(object sender, RoutedEventArgs e)
     {
         try
@@ -40,7 +53,7 @@ public partial class MainWindow : Window
             var userDataFolder = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "MapleLog.Desktop", "WebView2");
-            var env = await CoreWebView2Environment.CreateAsync(userDataFolder: userDataFolder);
+            var env = await CreateWebViewEnvironmentAsync(userDataFolder);
             await WebView.EnsureCoreWebView2Async(env);
         }
         catch (Exception ex)
@@ -61,6 +74,7 @@ public partial class MainWindow : Window
 
         var core = WebView.CoreWebView2!;
         _bridge = new NativeBridge(core, _settings, this);
+        BridgeLog.Write(UseWebViewGpu ? "WebView2 使用默认渲染" : "WebView2 已请求软件渲染");
 
         // 必须 await 完成再 Navigate，确保脚本在文档创建时注入；
         // 用 await 而非 .GetAwaiter().GetResult()，避免在 UI 线程上死锁。

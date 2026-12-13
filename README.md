@@ -17,3 +17,28 @@
 ## 完整画面传输
 
 从 0.1.1 起，桌面端默认通过共享内存传输完整的 RGBA 画面，网页继续管理校准和识别区域。无法使用 RGBA 时自动回退到 PNG。如需手动切回 PNG，可在启动时设置 `MAPLELOG_RGBA_FRAMES=0`。见[对照测试和启动方式](tests/MapleLog.FrameBench/README.md)。
+
+## 网页性能档位（开发分支）
+
+在网页的「识别性能」中调整「识别负载」。普通采集的低、中、默认、高、超高五档分别请求 0.25、0.5、1、4、8 帧/秒。当前站点切换档位后，桌面端会在同一截图会话中调整间隔。拾取、聊天和快捷消耗等功能可以单独请求更高频率，最高 30 帧/秒。实际送达速度还受窗口更新速度、硬件和网页绘制影响。
+
+新用户初始为「中」，每两秒取一帧。旧网页会自动保存「默认」，首次使用此分支时将该档位迁移为「中」，保留其他档位及事件采样设置。之后手动选择「默认」也会保留。仅影响桌面端的 WebView2 配置。
+
+运行开发版前按[构建步骤](tests/MapleLog.FrameBench/README.md)更新 Rust DLL 和桌面端。旧 DLL 不支持在截图过程中切换间隔。
+
+## 内存优化（开发分支）
+
+- WebView2 默认请求软件渲染，仅作用于本程序的网页。Rust WGC 截屏和原生 OCR 的 DirectML 配置保持不变。`--disable-gpu` 属于浏览器启动参数，运行时更新后需重新验证。
+- 首次收到有效的识别图片时，后台线程加载原生 OCR 模型。同一窗口复用已加载的模型，关闭窗口时释放。网页初始化所需的字典单独读取。第一次识别可能稍慢，模型不可用时交给网页 Worker 处理。
+- 关闭所有桌面端实例后启动开发版。需要单独对照时，可在 PowerShell 中使用下面的进程级开关，保留要测试的行即可。
+
+  ```powershell
+  $exe = Resolve-Path 'MapleLog.Desktop/bin/Debug/net11.0-windows10.0.19041.0/MapleLog.Desktop.exe'
+  $start = [System.Diagnostics.ProcessStartInfo]::new($exe.Path)
+  $start.UseShellExecute = $false
+  $start.Environment['MAPLELOG_WEBVIEW2_GPU'] = '1'       # 恢复 WebView2 默认渲染
+  $start.Environment['MAPLELOG_LAZY_NATIVE_OCR'] = '0'    # 启动时预加载原生模型
+  [System.Diagnostics.Process]::Start($start)
+  ```
+
+详见[测试结果与复测步骤](tests/MapleLog.FrameBench/README.md)。普通启动沿用正式版的个人配置和窗口选择。

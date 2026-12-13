@@ -24,6 +24,9 @@ public sealed class RustCapture : IDisposable
     private static extern IntPtr ml_capture_start(IntPtr hwnd, uint intervalMs);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void ml_capture_set_interval(IntPtr ctx, uint intervalMs);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr ml_capture_frame(IntPtr ctx, out uint len);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
@@ -64,11 +67,22 @@ public sealed class RustCapture : IDisposable
     public uint Height => _ctx != IntPtr.Zero ? ml_capture_height(_ctx) : 0;
 
     /// <summary>启动后台截屏。</summary>
-    public bool Start(IntPtr hwnd, int intervalMs = 500)
+    public bool Start(IntPtr hwnd, int intervalMs)
     {
         if (_ctx != IntPtr.Zero) Stop();
-        _ctx = ml_capture_start(hwnd, (uint)Math.Max(50, intervalMs));
+        _ctx = ml_capture_start(hwnd, (uint)Math.Max(33, intervalMs));
         return _ctx != IntPtr.Zero;
+    }
+
+    internal bool TrySetInterval(int intervalMs)
+    {
+        if (_ctx == IntPtr.Zero) return false;
+        try
+        {
+            ml_capture_set_interval(_ctx, (uint)intervalMs);
+            return true;
+        }
+        catch (EntryPointNotFoundException) { return false; }
     }
 
     // 只在抓帧线程调用。旧 DLL 没有此入口，保持原来的 PNG 通路。

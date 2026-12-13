@@ -37,8 +37,13 @@ public sealed class ScreenCapture : IDisposable
     private ulong _lastFrameHash;
     private bool _hasLastFrame;
 
-    /// <summary>帧节流间隔（毫秒），默认 500ms（2fps）。</summary>
-    public int MinFrameIntervalMs { get; set; } = 500;
+    // 网页的普通采集档位为 0.25–8 FPS，拾取等事件最高请求 30 FPS。
+    private volatile int _intervalMs = 2000;
+    internal void SetFrameRate(double fps)
+    {
+        if (!double.IsFinite(fps) || fps <= 0) return;
+        _intervalMs = (int)Math.Round(1000 / Math.Clamp(fps, 0.25, 30));
+    }
 
     /// <summary>发送帧最大宽度（等比缩放）。</summary>
     private const int MaxSendWidth = 1600;
@@ -65,12 +70,13 @@ public sealed class ScreenCapture : IDisposable
 
             // 优先 Rust WGC（后台可截，不要求前台）
             var rust = new RustCapture();
-            if (rust.Start(_hwnd, MinFrameIntervalMs))
+            var interval = _intervalMs;
+            if (rust.Start(_hwnd, interval))
             {
-                BridgeLog.Write($"Rust WGC 截屏已启动 hwnd=0x{_hwnd.ToInt64():X}");
+                BridgeLog.Write($"Rust WGC 截屏已启动 hwnd=0x{_hwnd.ToInt64():X}，间隔 {interval} ms");
                 _captureThread = new Thread(() =>
                 {
-                    using (rust) RustCaptureLoop(rust);
+                    using (rust) RustCaptureLoop(rust, interval);
                 }) { IsBackground = true, Name = "MapleRustCapture" };
                 _captureThread.Start();
                 return;
@@ -91,7 +97,7 @@ public sealed class ScreenCapture : IDisposable
     }
 
     /// <summary>Rust WGC 数据泵。只有抓帧线程切换格式和读取像素。</summary>
-    private void RustCaptureLoop(RustCapture rust)
+    private void RustCaptureLoop(RustCapture rust, int interval)
     {
         var frameCount = 0;
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -103,6 +109,15 @@ public sealed class ScreenCapture : IDisposable
         {
             try
             {
+                // 仅在拥有 Rust 句柄的线程改速，避免 UI 停止截屏时并发释放。
+                var requested = _intervalMs;
+                if (requested != interval)
+                {
+                    interval = requested;
+                    BridgeLog.Write(rust.TrySetInterval(interval)
+                        ? $"Rust WGC 截屏间隔调整为 {interval} ms"
+                        : "旧版截屏 DLL 不支持动态调速，重新选择窗口后生效");
+                }
                 if (raw && !RequestRgba)
                 {
                     rust.TrySetRgba(false);
@@ -140,7 +155,7 @@ public sealed class ScreenCapture : IDisposable
             {
                 BridgeLog.Write("Rust 泵异常: " + ex.Message);
             }
-            Thread.Sleep(50);
+            Thread.Sleep(Math.Min(interval / 3, 50));
         }
         BridgeLog.Write($"Rust WGC 数据泵退出（共 {frameCount} 帧）");
     }
@@ -162,6 +177,7 @@ public sealed class ScreenCapture : IDisposable
 
         while (_running)
         {
+            var started = Environment.TickCount64;
             try
             {
                 // 句柄失效则自动找回（游戏重启后旧句柄无效）
@@ -231,8 +247,12 @@ public sealed class ScreenCapture : IDisposable
                     BridgeLog.Write($"截屏异常（{consecutiveFail}）: {ex.Message}");
             }
 
-            var waited = 0;
-            while (_running && waited < MinFrameIntervalMs) { Thread.Sleep(20); waited += 20; }
+            while (_running)
+            {
+                var remaining = _intervalMs - (Environment.TickCount64 - started);
+                if (remaining <= 0) break;
+                Thread.Sleep((int)Math.Min(20, remaining));
+            }
         }
         BridgeLog.Write("抓帧线程退出");
     }
