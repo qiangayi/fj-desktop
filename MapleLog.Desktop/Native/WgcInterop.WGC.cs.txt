@@ -1,0 +1,191 @@
+﻿using System;
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+namespace MapleLog.Desktop.Native;
+
+/// <summary>
+/// Windows.Graphics.Capture (WGC) 互操作封装 —— 已验证可用的最终方案。
+///
+/// 关键结论（Windows 11 build 26300 实测）：
+///   1. 传统 IGraphicsCaptureItemInterop 已废弃（RoGetActivationFactory → E_NOINTERFACE）。
+///   2. 正确入口：IGraphicsCaptureItemStatics2.TryCreateFromWindowId(WindowId)。
+///   3. WindowId 编码 = ((ulong)pid &lt;&lt; 32) | ((ulong)hwnd &amp; 0xFFFFFFFF)。
+///   4. 拿到原始指针后，用 WinRT.MarshalInterface&lt;T&gt;.FromAbi(ptr) 转成托管投影对象，
+///      之后就可以用正常的投影 API（FramePool.Create / CreateCaptureSession / TryGetNextFrame）。
+///   5. 无需 Windows SDK、无需 VS 打包组件、无需手写 vtable 调 WinRT 方法。
+///
+/// 效果：可以**后台截取被遮挡的窗口**，不要求窗口在前台。
+/// </summary>
+internal static class WgcInterop
+{
+    [DllImport("combase.dll", PreserveSig = true, CharSet = CharSet.Unicode)]
+    private static extern int WindowsCreateString(string src, int len, out IntPtr hstr);
+
+    [DllImport("combase.dll", PreserveSig = true)]
+    private static extern int WindowsDeleteString(IntPtr hstr);
+
+    [DllImport("combase.dll", PreserveSig = true)]
+    private static extern int RoGetActivationFactory(IntPtr hstr, ref Guid iid, out IntPtr factory);
+
+    [DllImport("d3d11.dll", PreserveSig = true)]
+    private static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+
+    private static readonly Guid IID_ItemStatics2 = new("3B92ACC9-E584-5862-BF5C-9C316C6D2DBB");
+
+    /// <summary>IInspectable 之后第一个自定义方法的槽位。</summary>
+    private const int S0 = 6;
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int TryCreateFromWindowIdFn(IntPtr self, ulong windowId, out IntPtr result);
+
+    // 缓存的反射句柄
+    private static Assembly? _wgsAsm;
+    private static Type? _ifaceItem;
+    private static Type? _ifaceD3DDevice;
+    private static MethodInfo? _abiItemFromAbi;
+    private static MethodInfo? _marshalFromAbiOpen;
+
+    private static void EnsureReflection()
+    {
+        if (_wgsAsm != null) return;
+        _wgsAsm = Assembly.Load("Microsoft.Windows.SDK.NET");
+        _ifaceItem = _wgsAsm.GetType("Windows.Graphics.Capture.GraphicsCaptureItem");
+        _ifaceD3DDevice = _wgsAsm.GetType("Windows.Graphics.DirectX.Direct3D11.IDirect3DDevice");
+        var abiItem = _wgsAsm.GetType("ABI.Windows.Graphics.Capture.GraphicsCaptureItem");
+        _abiItemFromAbi = abiItem?.GetMethod("FromAbi", BindingFlags.Public | BindingFlags.Static)
+            ?? throw new InvalidOperationException("找不到 GraphicsCaptureItem.FromAbi");
+
+        var wr = Assembly.Load("WinRT.Runtime");
+        var miType = wr.GetType("WinRT.MarshalInterface`1")
+            ?? throw new InvalidOperationException("找不到 WinRT.MarshalInterface`1");
+        _marshalFromAbiOpen = miType.GetMethod("FromAbi", BindingFlags.Public | BindingFlags.Static)
+            ?? throw new InvalidOperationException("找不到 MarshalInterface<T>.FromAbi");
+    }
+
+    /// <summary>把原始接口指针转成托管投影对象。</summary>
+    public static object MarshalFromAbi(Type interfaceType, IntPtr ptr)
+    {
+        EnsureReflection();
+        var closed = _marshalFromAbiOpen!.DeclaringType!.MakeGenericType(interfaceType);
+        var m = closed.GetMethod("FromAbi", BindingFlags.Public | BindingFlags.Static)!;
+        try { return m.Invoke(null, new object[] { ptr })!; }
+        catch (TargetInvocationException ex) { throw ex.InnerException ?? ex; }
+    }
+
+    /// <summary>
+    /// 取 WinRT 投影对象的真实 ABI 指针（ThisPtr）。
+    /// 关键：必须用 WinRT.MarshalInterface&lt;T&gt;.CreateMarshaler(obj).ThisPtr，
+    /// 不能用 Marshal.GetIUnknownForObject（对 WinRT 对象会得到错误指针，导致 QI 失败或崩溃）。
+    /// </summary>
+    public static IntPtr GetAbiPointer(object winrtObject, Type interfaceType)
+    {
+        EnsureReflection();
+        var wr = Assembly.Load("WinRT.Runtime");
+        var miType = wr.GetType("WinRT.MarshalInterface`1")
+            ?? throw new InvalidOperationException("找不到 WinRT.MarshalInterface`1");
+        var closed = miType.MakeGenericType(interfaceType);
+        var createM = closed.GetMethod("CreateMarshaler", BindingFlags.Public | BindingFlags.Static)
+            ?? throw new InvalidOperationException("找不到 CreateMarshaler");
+        var objRef = createM.Invoke(null, new[] { winrtObject });
+        if (objRef == null) throw new InvalidOperationException("CreateMarshaler 返回 null");
+
+        var tp = objRef.GetType().GetProperty("ThisPtr",
+            BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic);
+        if (tp == null) throw new InvalidOperationException("IObjectReference 没有 ThisPtr");
+        return (IntPtr)tp.GetValue(objRef)!;
+    }
+
+    // ===== DXGI Interface Access =====
+    private static readonly Guid IID_DxgiInterfaceAccess = new("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1");
+    private static readonly Guid IID_ID3D11Texture2D = new("6F15AAF2-D208-4E89-9AB4-489535D34F9C");
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int QueryInterfaceFn(IntPtr self, ref Guid iid, out IntPtr result);
+
+    /// <summary>
+    /// 从 IDirect3DSurface 拿到 ID3D11Texture2D 指针。
+    /// 路径：ThisPtr → QI(IDirect3DDxgiInterfaceAccess) → GetInterface(ID3D11Texture2D)。
+    /// </summary>
+    public static IntPtr GetTexture2DFromSurface(object surface)
+    {
+        EnsureReflection();
+        var surfIface = _wgsAsm!.GetType("Windows.Graphics.DirectX.Direct3D11.IDirect3DSurface")
+            ?? throw new InvalidOperationException("找不到 IDirect3DSurface 接口");
+
+        var thisPtr = GetAbiPointer(surface, surfIface);
+        if (thisPtr == IntPtr.Zero) throw new InvalidOperationException("surface ThisPtr 为空");
+
+        // QI 到 IDirect3DDxgiInterfaceAccess
+        var iidAcc = IID_DxgiInterfaceAccess;
+        var qi = GetFn<QueryInterfaceFn>(thisPtr, 0);
+        var hr = qi(thisPtr, ref iidAcc, out var access);
+        if (hr < 0) throw new COMException($"QI(IDirect3DDxgiInterfaceAccess) 失败 (0x{hr:X8})", hr);
+
+        try
+        {
+            // IDirect3DDxgiInterfaceAccess 的方法顺序：6=get_Iids? 实际 GetInterface 在槽 3
+            var iidTex = IID_ID3D11Texture2D;
+            var getIface = GetFn<QueryInterfaceFn>(access, 3);
+            hr = getIface(access, ref iidTex, out var tex);
+            if (hr < 0) throw new COMException($"GetInterface(ID3D11Texture2D) 失败 (0x{hr:X8})", hr);
+            return tex;
+        }
+        finally { Marshal.Release(access); }
+    }
+
+    /// <summary>对指定窗口创建 GraphicsCaptureItem（返回托管对象，可直接调投影 API）。</summary>
+    public static object CreateCaptureItem(IntPtr hwnd)
+    {
+        EnsureReflection();
+        GetWindowThreadProcessId(hwnd, out var pid);
+        var windowId = ((ulong)pid << 32) | ((ulong)hwnd.ToInt64() & 0xFFFFFFFFul);
+
+        var hr = WindowsCreateString(
+            "Windows.Graphics.Capture.GraphicsCaptureItem",
+            "Windows.Graphics.Capture.GraphicsCaptureItem".Length, out var hstr);
+        if (hr < 0) throw new COMException("WindowsCreateString 失败", hr);
+        try
+        {
+            var iid = IID_ItemStatics2;
+            hr = RoGetActivationFactory(hstr, ref iid, out var fac);
+            if (hr < 0) throw new COMException("RoGetActivationFactory(GraphicsCaptureItem) 失败", hr);
+            try
+            {
+                var vtbl = Marshal.ReadIntPtr(fac);
+                var fnPtr = Marshal.ReadIntPtr(vtbl, S0 * IntPtr.Size);
+                var fn = Marshal.GetDelegateForFunctionPointer<TryCreateFromWindowIdFn>(fnPtr);
+                hr = fn(fac, windowId, out var itemPtr);
+                if (hr < 0) throw new COMException("TryCreateFromWindowId 失败", hr);
+                if (itemPtr == IntPtr.Zero) throw new InvalidOperationException("捕获项为空");
+
+                var obj = _abiItemFromAbi!.Invoke(null, new object[] { itemPtr });
+                if (obj == null) throw new InvalidOperationException("FromAbi 返回 null");
+                return obj;
+            }
+            finally { Marshal.Release(fac); }
+        }
+        finally { WindowsDeleteString(hstr); }
+    }
+
+    /// <summary>用 DXGI 设备创建 WinRT IDirect3DDevice（托管对象）。</summary>
+    public static object CreateDirect3DDevice(IntPtr dxgiDevice)
+    {
+        EnsureReflection();
+        var hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice, out var devPtr);
+        if (hr < 0) throw new COMException("CreateDirect3D11DeviceFromDXGIDevice 失败", hr);
+        return MarshalFromAbi(_ifaceD3DDevice!, devPtr);
+    }
+    private static T GetFn<T>(IntPtr obj, int slot) where T : Delegate
+    {
+        if (obj == IntPtr.Zero) throw new InvalidOperationException("接口指针为空");
+        var vtbl = Marshal.ReadIntPtr(obj);
+        if (vtbl == IntPtr.Zero) throw new InvalidOperationException("vtable 为空");
+        var fnPtr = Marshal.ReadIntPtr(vtbl, slot * IntPtr.Size);
+        if (fnPtr == IntPtr.Zero) throw new InvalidOperationException($"vtable 槽 {slot} 为空");
+        return Marshal.GetDelegateForFunctionPointer<T>(fnPtr);
+    }
+}

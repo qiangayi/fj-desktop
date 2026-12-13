@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWPF>true</UseWPF>
+    <!-- 截屏黑屏检测用指针采样（unsafe） -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MapleLog.Desktop</AssemblyName>
+    <RootNamespace>MapleLog.Desktop</RootNamespace>
+    <!-- PerMonitorV2 DPI 感知，保证截屏坐标与 DWM 物理像素一致 -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- 应用图标（任务栏/资源管理器/exe） -->
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <Title>枫记桌面端</Title>
+    <Version>0.1.0</Version>
+    <!-- 本机只装了 .NET 11 SDK；运行时用 net9 目标需对应运行时，本地 dev 用 net11 更稳 -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3296.44" />
+    <!-- 路线 Y：纯 Win32 PrintWindow + GDI 截屏，无需 SharpDX / WinRT / WGC 互操作包。 -->
+  </ItemGroup>
+
+  <!-- M3：OCR 模型随程序输出（与站点同源 PP-OCRv6 small det+rec） -->
+  <ItemGroup>
+    <None Include="Models\*.onnx" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Models\*.yml" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- Rust WGC 截屏模块（后台可截） -->
+  <ItemGroup>
+    <None Include="..\MapleLog.Rust\MapleLog.Capture\target\release\maplelog_capture.dll"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="maplelog_capture.dll" />
+  </ItemGroup>
+
+  <!-- 图标资源 -->
+  <ItemGroup>
+    <Resource Include="Assets\app.ico" />
+  </ItemGroup>
+
+  <!-- 在线方案(A): 不再打包本地镜像 wwwroot，资源由真实站点提供。 -->
+</Project>

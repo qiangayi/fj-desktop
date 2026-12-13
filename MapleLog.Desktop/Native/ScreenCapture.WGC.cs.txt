@@ -1,0 +1,525 @@
+﻿using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading;
+using MapleLog.Desktop.Bridge;
+
+namespace MapleLog.Desktop.Native;
+
+/// <summary>
+/// 原生截屏（WGC 方案，已验证可用）。
+///
+/// 相比旧的屏幕拷贝（CopyFromScreen）：
+///   · **不需要窗口在前台**——被其他窗口遮挡也能截到
+///   · 从 DWM 合成器拿窗口画面，不受桌面遮挡影响
+///   · 游戏最小化时仍无画面（系统限制）
+///
+/// 像素读取刻意避开手写 D3D11 vtable（那是 native 崩溃的来源），
+/// 改用 Windows.Graphics.Imaging.SoftwareBitmap.CreateCopyFromSurfaceAsync，
+/// 全程托管调用，崩溃可控。
+/// </summary>
+public sealed class ScreenCapture : IDisposable
+{
+    private readonly object _lock = new();
+    private Thread? _captureThread;
+    private volatile bool _running;
+    private IntPtr _hwnd;
+
+    private Bitmap? _bitmap;
+    private MemoryStream? _pngStream;
+    private ulong _lastFrameHash;
+    private bool _hasLastFrame;
+
+    /// <summary>帧节流（毫秒），默认 500ms。</summary>
+    public int MinFrameIntervalMs { get; set; } = 500;
+
+    private const int MaxSendWidth = 1600;
+
+    public event Action<byte[], int>? FrameAvailable;
+    public event Action<string>? CaptureFailed;
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    // ===== 反射缓存 =====
+    private static Assembly? _sdk;
+    private static Type? _sbType;          // SoftwareBitmap
+    private static Type? _fpType;          // Direct3D11CaptureFramePool
+    private static Type? _fmtType;         // DirectXPixelFormat
+    private static Type? _sizeType;        // SizeInt32
+    private static MethodInfo? _fpCreate;
+    private static MethodInfo? _createCopyFromSurface;
+
+    private static void EnsureReflection()
+    {
+        if (_sdk != null) return;
+        _sdk = Assembly.Load("Microsoft.Windows.SDK.NET");
+        _sbType = _sdk.GetType("Windows.Graphics.Imaging.SoftwareBitmap");
+        _fpType = _sdk.GetType("Windows.Graphics.Capture.Direct3D11CaptureFramePool");
+        _fmtType = _sdk.GetType("Windows.Graphics.DirectX.DirectXPixelFormat");
+        _sizeType = _sdk.GetType("Windows.Graphics.SizeInt32");
+
+        _fpCreate = _fpType?.GetMethod("Create", BindingFlags.Public | BindingFlags.Static);
+        _createCopyFromSurface = _sbType?.GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .FirstOrDefault(m => m.Name == "CreateCopyFromSurfaceAsync" && m.GetParameters().Length == 1);
+    }
+
+    public void Start(IntPtr hwnd)
+    {
+        if (_running) Stop();
+        lock (_lock)
+        {
+            _hwnd = hwnd;
+            _running = true;
+            _captureThread = new Thread(CaptureLoop) { IsBackground = true, Name = "MapleWgc" };
+            _captureThread.Start();
+        }
+    }
+
+    public void Stop()
+    {
+        lock (_lock) { _running = false; }
+    }
+
+    private void CaptureLoop()
+    {
+        BridgeLog.Write($"WGC 线程启动 hwnd=0x{_hwnd.ToInt64():X}");
+
+        IntPtr dxgi = IntPtr.Zero;
+        object? item = null, pool = null, session = null;
+        MethodInfo? tryGetFrame = null;
+        PropertyInfo? surfaceProp = null;
+
+        try
+        {
+            // 0. 句柄有效性检查 + 自动找回
+            if (!IsWindow(_hwnd))
+            {
+                var recovered = TryRecoverWindow();
+                if (recovered == IntPtr.Zero)
+                {
+                    var msg = $"游戏窗口已失效（句柄 0x{_hwnd.ToInt64():X}）。游戏可能重启过，请回到桌面端重新选择窗口。";
+                    BridgeLog.Write("WGC " + msg);
+                    CaptureFailed?.Invoke(msg);
+                    return;
+                }
+                _hwnd = recovered;
+                BridgeLog.Write($"游戏窗口句柄已自动找回: 0x{_hwnd.ToInt64():X}");
+            }
+
+            EnsureReflection();
+
+            // 1. D3D11 设备 + WinRT IDirect3DDevice
+            using var d3d = D3D11.Device.Create();
+            dxgi = d3d.QueryDxgiDevice();
+            var winrtDevice = WgcInterop.CreateDirect3DDevice(dxgi);
+            BridgeLog.Write("D3D11 设备就绪");
+
+            // 2. 捕获项
+            item = WgcInterop.CreateCaptureItem(_hwnd);
+            var sizeObj = item.GetType().GetProperty("Size")!.GetValue(item)
+                          ?? throw new InvalidOperationException("拿不到捕获尺寸");
+            var (w, h) = ReadSizeInt32(sizeObj);
+            if (w <= 0 || h <= 0) throw new InvalidOperationException($"尺寸无效 {w}x{h}");
+            BridgeLog.Write($"WGC 捕获项就绪 {w}x{h}");
+
+            // 3. FramePool + Session
+            var sizeVal = MakeSizeInt32(_sizeType!, w, h);
+            var fmtVal = Enum.ToObject(_fmtType!, 87);   // B8G8R8A8UIntNormalized
+            pool = _fpCreate!.Invoke(null, new[] { winrtDevice, fmtVal, (object)2, sizeVal })
+                   ?? throw new InvalidOperationException("FramePool 创建失败");
+            session = pool.GetType().GetMethod("CreateCaptureSession")!.Invoke(pool, new[] { item })
+                      ?? throw new InvalidOperationException("会话创建失败");
+            session.GetType().GetMethod("StartCapture")!.Invoke(session, null);
+            BridgeLog.Write("WGC 捕获已开始（后台可截，无需前台）");
+
+            tryGetFrame = pool.GetType().GetMethod("TryGetNextFrame")!;
+            surfaceProp = tryGetFrame.ReturnType.GetProperty("Surface")!;
+
+            int okFrames = 0;
+            var lastErr = "";
+            while (_running)
+            {
+                try
+                {
+                    var frame = tryGetFrame.Invoke(pool, null);
+                    if (frame == null) { Thread.Sleep(30); continue; }
+
+                    var surface = surfaceProp.GetValue(frame);
+                    if (surface == null) { Thread.Sleep(30); continue; }
+
+                    var png = ReadSurfaceToPng(surface, w, h);
+                    if (png != null)
+                    {
+                        if (okFrames == 0) BridgeLog.Write($"WGC 首帧成功 {w}x{h}");
+                        okFrames++;
+                        lastErr = "";
+
+                        var hash = Fnv1a(png, png.Length);
+                        if (!_hasLastFrame || hash != _lastFrameHash)
+                        {
+                            _lastFrameHash = hash;
+                            _hasLastFrame = true;
+                            FrameAvailable?.Invoke(png, png.Length);
+                        }
+                    }
+                    else if (lastErr != "null-png")
+                    {
+                        lastErr = "null-png";
+                        BridgeLog.Write("WGC 帧转换返回空");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    var m = ex.GetBaseException().Message;
+                    if (lastErr != m) { lastErr = m; BridgeLog.Write("WGC 单帧异常: " + m); }
+                }
+
+                var waited = 0;
+                while (_running && waited < MinFrameIntervalMs) { Thread.Sleep(20); waited += 20; }
+            }
+        }
+        catch (Exception ex)
+        {
+            BridgeLog.Write($"WGC 启动失败: {ex.GetBaseException()}");
+            CaptureFailed?.Invoke("WGC 截屏失败：" + ex.GetBaseException().Message);
+        }
+        finally
+        {
+            try { session?.GetType().GetMethod("Dispose")?.Invoke(session, null); } catch { }
+            try { pool?.GetType().GetMethod("Dispose")?.Invoke(pool, null); } catch { }
+            if (dxgi != IntPtr.Zero) Marshal.Release(dxgi);
+            BridgeLog.Write("WGC 线程退出");
+        }
+    }
+
+    /// <summary>
+    /// Surface → PNG（纯托管路径）。
+    /// 先用 SoftwareBitmap.CreateCopyFromSurfaceAsync 拿到 Bitmap，再统一转 Bgra8、读像素。
+    /// </summary>
+    private byte[]? ReadSurfaceToPng(object surface, int width, int height)
+    {
+        try
+        {
+            if (_createCopyFromSurface == null || _sbType == null)
+            {
+                BridgeLog.Write("读帧: SoftwareBitmap API 不可用");
+                return null;
+            }
+
+            var op = _createCopyFromSurface.Invoke(null, new[] { surface });
+            if (op == null) return null;
+
+            var sb = AwaitAsync(op);
+            if (sb == null) return null;
+
+            var pfType = _sdk!.GetType("Windows.Graphics.Imaging.BitmapPixelFormat")!;
+            var curFmt = _sbType.GetProperty("BitmapPixelFormat")!.GetValue(sb);
+            var curFmtVal = Convert.ToInt32(curFmt);
+            var curAlpha = _sbType.GetProperty("BitmapAlphaMode")!.GetValue(sb);
+            var curAlphaVal = Convert.ToInt32(curAlpha);
+
+            // BitmapPixelFormat.Bgra8 = 4；BitmapAlphaMode.Ignore = 2
+            var bgra8 = Enum.ToObject(pfType, 4);
+            var alphaIgnore = Enum.ToObject(_sdk.GetType("Windows.Graphics.Imaging.BitmapAlphaMode")!, 2);
+
+            if (curFmtVal != 4 || curAlphaVal != 2)
+            {
+                // Convert(SoftwareBitmap, BitmapPixelFormat, BitmapAlphaMode)
+                var amType = _sdk.GetType("Windows.Graphics.Imaging.BitmapAlphaMode")!;
+                var convM = _sbType.GetMethod("Convert", BindingFlags.Public | BindingFlags.Static,
+                    null, new[] { _sbType, pfType, amType }, null);
+                if (convM != null)
+                {
+                    var conv = convM.Invoke(null, new[] { sb, bgra8, alphaIgnore });
+                    if (conv != null) sb = conv;
+                }
+                else
+                {
+                    BridgeLog.Write($"读帧: 无法 Convert（原格式 {curFmtVal}, alpha {curAlphaVal}）");
+                }
+            }
+
+            var pw = (int)_sbType.GetProperty("PixelWidth")!.GetValue(sb)!;
+            var ph = (int)_sbType.GetProperty("PixelHeight")!.GetValue(sb)!;
+            if (pw <= 0 || ph <= 0) return null;
+
+            // 用 LockBuffer 读像素（这是 SoftwareBitmap 官方推荐的读取方式）
+            var pixels = ReadPixelsViaLockBuffer(sb, pw, ph);
+            if (pixels == null)
+            {
+                BridgeLog.Write("读帧: LockBuffer 失败");
+                return null;
+            }
+
+            return PixelsToPng(pixels, pw, ph);
+        }
+        catch (Exception ex)
+        {
+            BridgeLog.Write("读帧失败: " + ex.GetBaseException().Message);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 用 SoftwareBitmap.LockBuffer(Read) → BitmapBuffer → IMemoryBufferReference
+    /// → IBufferByteAccess 拿数据指针，复制出 BGRA 字节。
+    /// </summary>
+    private byte[]? ReadPixelsViaLockBuffer(object softwareBitmap, int width, int height)
+    {
+        object? bufferRef = null;
+        object? bitmapBuffer = null;
+        try
+        {
+            var modeType = _sdk!.GetType("Windows.Graphics.Imaging.BitmapBufferAccessMode")!;
+            var readMode = Enum.ToObject(modeType, 0);   // Read
+
+            var lockM = _sbType!.GetMethod("LockBuffer", new[] { modeType })
+                ?? throw new InvalidOperationException("找不到 LockBuffer");
+            bitmapBuffer = lockM.Invoke(softwareBitmap, new[] { readMode })
+                ?? throw new InvalidOperationException("LockBuffer 返回空");
+
+            // BitmapBuffer.CreateReference() → IMemoryBufferReference
+            var createRef = bitmapBuffer.GetType().GetMethod("CreateReference")
+                ?? throw new InvalidOperationException("找不到 CreateReference");
+            bufferRef = createRef.Invoke(bitmapBuffer, null)
+                ?? throw new InvalidOperationException("CreateReference 返回空");
+
+            // 通过 ThisPtr + IBufferByteAccess 拿指针
+            var memBufIface = _sdk.GetType("Windows.Foundation.IMemoryBufferReference")!;
+            var ptr = WgcInterop.GetAbiPointer(bufferRef, memBufIface);
+
+            var iidByteAccess = new Guid("905A0FEF-BC53-11DF-8C49-001E4FC686DA");
+            var qi = Marshal.GetDelegateForFunctionPointer<QIFn>(
+                Marshal.ReadIntPtr(Marshal.ReadIntPtr(ptr), 0));
+            var iid = iidByteAccess;
+            var hr = qi(ptr, ref iid, out var access);
+            if (hr < 0)
+            {
+                BridgeLog.Write($"IBufferByteAccess QI 失败 0x{hr:X8}");
+                return null;
+            }
+
+            try
+            {
+                var getBuf = Marshal.GetDelegateForFunctionPointer<GetBufferFn>(
+                    Marshal.ReadIntPtr(Marshal.ReadIntPtr(access), 3 * IntPtr.Size));
+                hr = getBuf(access, out var data);
+                if (hr < 0 || data == IntPtr.Zero)
+                {
+                    BridgeLog.Write("IBufferByteAccess.Buffer 失败");
+                    return null;
+                }
+
+                // 用 BitmapBuffer.GetPlaneDescription(0) 拿 stride
+                var planeDesc = bitmapBuffer.GetType().GetMethod("GetPlaneDescription")!
+                    .Invoke(bitmapBuffer, new object[] { 0 });
+                var stride = (int)planeDesc!.GetType().GetProperty("Stride")!.GetValue(planeDesc)!;
+                if (stride <= 0) stride = width * 4;
+
+                // 复制整块（含 padding）
+                var totalBytes = stride * height;
+                var raw = new byte[totalBytes];
+                Marshal.Copy(data, raw, 0, totalBytes);
+
+                // 去 padding → 紧凑 BGRA
+                var compact = new byte[width * height * 4];
+                for (var y = 0; y < height; y++)
+                    Buffer.BlockCopy(raw, y * stride, compact, y * width * 4, width * 4);
+
+                return compact;
+            }
+            finally { Marshal.Release(access); }
+        }
+        catch (Exception ex)
+        {
+            BridgeLog.Write("LockBuffer 读像素失败: " + ex.GetBaseException().Message);
+            return null;
+        }
+        finally
+        {
+            try { (bufferRef as IDisposable)?.Dispose(); } catch { }
+            try { (bitmapBuffer as IDisposable)?.Dispose(); } catch { }
+        }
+    }
+
+    /// <summary>用 BitmapEncoder 把 SoftwareBitmap 编码成 PNG 字节（全托管）。</summary>
+    /// <summary>等待 IAsyncOperation&lt;SoftwareBitmap&gt; 完成。</summary>
+    private static object? AwaitAsync(object asyncOp)
+    {
+        try
+        {
+            var t = asyncOp.GetType();
+            var statusProp = t.GetProperty("Status");
+            var getResults = t.GetMethod("GetResults");
+            if (getResults == null) return null;
+
+            if (statusProp != null)
+            {
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 3000)
+                {
+                    var st = statusProp.GetValue(asyncOp)?.ToString() ?? "";
+                    if (st == "Completed") break;
+                    if (st == "Error" || st == "Canceled") return null;
+                    Thread.Sleep(5);
+                }
+            }
+            return getResults.Invoke(asyncOp, null);
+        }
+        catch (Exception ex)
+        {
+            BridgeLog.Write("等待异步失败: " + ex.GetBaseException().Message);
+            return null;
+        }
+    }
+
+    /// <summary>用 IBufferByteAccess 直接读 SoftwareBitmap 的像素。</summary>
+
+    private byte[]? PixelsToPng(byte[] pixels, int width, int height)
+    {
+        try
+        {
+            var sendW = width;
+            var sendH = height;
+            if (width > MaxSendWidth)
+            {
+                sendW = MaxSendWidth;
+                sendH = Math.Max(1, (int)Math.Round(height * (double)MaxSendWidth / width));
+            }
+
+            if (_bitmap == null || _bitmap.Width != sendW || _bitmap.Height != sendH)
+            {
+                _bitmap?.Dispose();
+                _bitmap = new Bitmap(sendW, sendH, PixelFormat.Format32bppRgb);
+            }
+
+            var bmpData = _bitmap.LockBits(new Rectangle(0, 0, sendW, sendH),
+                ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                unsafe
+                {
+                    var dst = (byte*)bmpData.Scan0;
+                    var dstStride = bmpData.Stride;
+                    var srcStride = width * 4;
+                    fixed (byte* srcBase = pixels)
+                    {
+                        for (var y = 0; y < sendH; y++)
+                        {
+                            var srcY = sendW == width ? y : (int)((long)y * height / sendH);
+                            if (srcY >= height) srcY = height - 1;
+                            var srcRow = srcBase + (long)srcY * srcStride;
+                            var dstRow = dst + (long)y * dstStride;
+                            if (sendW == width)
+                            {
+                                Buffer.MemoryCopy(srcRow, dstRow, dstStride, srcStride);
+                            }
+                            else
+                            {
+                                for (var x = 0; x < sendW; x++)
+                                {
+                                    var srcX = (int)((long)x * width / sendW);
+                                    var s = srcRow + srcX * 4;
+                                    var d = dstRow + x * 4;
+                                    d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            finally { _bitmap.UnlockBits(bmpData); }
+
+            _pngStream ??= new MemoryStream(1 << 20);
+            _pngStream.SetLength(0);
+            _bitmap.Save(_pngStream, ImageFormat.Png);
+            return _pngStream.GetBuffer();
+        }
+        catch (Exception ex)
+        {
+            BridgeLog.Write("PNG 编码失败: " + ex.GetBaseException().Message);
+            return null;
+        }
+    }
+
+    // ===== 工具 =====
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int QIFn(IntPtr self, ref Guid iid, out IntPtr result);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int GetBufferFn(IntPtr self, out IntPtr data);
+
+    private static (int W, int H) ReadSizeInt32(object sizeObj)
+    {
+        var t = sizeObj.GetType();
+        int Get(string name)
+        {
+            var p = t.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+            if (p != null) return Convert.ToInt32(p.GetValue(sizeObj));
+            var f = t.GetField(name, BindingFlags.Public | BindingFlags.Instance);
+            if (f != null) return Convert.ToInt32(f.GetValue(sizeObj));
+            throw new InvalidOperationException($"SizeInt32 无 {name}");
+        }
+        return (Get("Width"), Get("Height"));
+    }
+
+    private static object MakeSizeInt32(Type sizeType, int w, int h)
+    {
+        var obj = Activator.CreateInstance(sizeType)!;
+        var fp = sizeType.GetField("Width", BindingFlags.Public | BindingFlags.Instance);
+        if (fp != null)
+        {
+            fp.SetValue(obj, w);
+            sizeType.GetField("Height", BindingFlags.Public | BindingFlags.Instance)!.SetValue(obj, h);
+        }
+        else
+        {
+            sizeType.GetProperty("Width", BindingFlags.Public | BindingFlags.Instance)!.SetValue(obj, w);
+            sizeType.GetProperty("Height", BindingFlags.Public | BindingFlags.Instance)!.SetValue(obj, h);
+        }
+        return obj;
+    }
+
+    /// <summary>按进程名/标题找回游戏窗口。</summary>
+    private static IntPtr TryRecoverWindow()
+    {
+        try
+        {
+            var wins = WindowEnumerator.ListVisibleWindows();
+            var byProc = wins.FirstOrDefault(w =>
+                w.ProcessName.Contains("maplestory", StringComparison.OrdinalIgnoreCase) ||
+                w.ProcessName.Contains("maple", StringComparison.OrdinalIgnoreCase));
+            if (byProc != null) return byProc.Handle;
+            var byTitle = wins.FirstOrDefault(w =>
+                w.Title.Contains("冒险岛", StringComparison.OrdinalIgnoreCase));
+            return byTitle?.Handle ?? IntPtr.Zero;
+        }
+        catch { return IntPtr.Zero; }
+    }
+
+    private static ulong Fnv1a(byte[] data, int length)
+    {
+        const ulong offset = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        var hash = offset;
+        for (var i = 0; i < length; i++) { hash ^= data[i]; hash *= prime; }
+        return hash;
+    }
+
+    public void Dispose()
+    {
+        Stop();
+        try { _captureThread?.Join(1500); } catch { }
+        _bitmap?.Dispose();
+        _pngStream?.Dispose();
+        _bitmap = null;
+        _pngStream = null;
+    }
+}

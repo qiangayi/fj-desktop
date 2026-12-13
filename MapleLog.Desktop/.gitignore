@@ -1,0 +1,11 @@
+bin/
+obj/
+*.user
+.vs/
+# 站点镜像产物：体积大，通常不入库，用 scripts/mirror-site.ps1 重新生成
+MapleLog.Desktop/wwwroot/assets/
+MapleLog.Desktop/wwwroot/index.html
+MapleLog.Desktop/wwwroot/manifest.webmanifest
+MapleLog.Desktop/wwwroot/favicon.png
+MapleLog.Desktop/wwwroot/icon-192.png
+MapleLog.Desktop/wwwroot/icon-512.png

@@ -1,0 +1,28 @@
+# 本机发布包和开发输出
+/release/
+**/bin/
+**/obj/
+**/target/
+**/wwwroot/
+.vs/
+*.user
+*.suo
+
+# 本机试验、第三方站点副本和原始诊断记录
+/_*/
+/*.csv
+/OCR内存定位-*.json
+*.log
+*.dmp
+**/WebView2/
+**/ocr-samples/
+last-frame.png
+settings.json
+.env
+.env.*
+
+# 早期独立 Rust 验证工程。实际使用 MapleLog.Rust/MapleLog.Capture
+/MapleLog.Rust/models/
+/MapleLog.Rust/src/
+/MapleLog.Rust/Cargo.toml
+/MapleLog.Rust/Cargo.lock

@@ -1,0 +1,203 @@
+using System;
+using System.Runtime.InteropServices;
+
+namespace MapleLog.Desktop.Native;
+
+/// <summary>
+/// 最小可用的 D3D11 封装（纯 P/Invoke，不依赖 SharpDX）。
+/// 只做 WGC 需要的三件事：建设备、把 GPU 纹理拷到 staging、Map 读回像素。
+///
+/// 用到的 vtable 槽位（D3D11 头文件顺序，IUnknown 前 3 槽之后）：
+///   ID3D11Device          [40] CreateTexture2D
+///   ID3D11DeviceContext   [14] Map   [15] Unmap   [49] CopyResource
+///   ID3D11Texture2D       [10] GetDesc
+/// </summary>
+internal static class D3D11
+{
+    [DllImport("d3d11.dll", PreserveSig = true)]
+    private static extern int D3D11CreateDevice(
+        IntPtr adapter, int driverType, IntPtr software, uint flags,
+        IntPtr featureLevels, uint featureLevelsCount, uint sdkVersion,
+        out IntPtr device, out int featureLevel, out IntPtr immediateContext);
+
+    [DllImport("dxgi.dll", PreserveSig = true)]
+    private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr factory);
+
+    private const int D3D_DRIVER_TYPE_HARDWARE = 1;
+    private const uint D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20;
+    private const uint D3D11_SDK_VERSION = 7;
+
+    private const int DXGI_FORMAT_B8G8R8A8_UNORM = 87;
+    private const int D3D11_USAGE_STAGING = 3;
+    private const uint D3D11_CPU_ACCESS_READ = 0x20000;
+    private const uint D3D11_MAP_READ = 1;
+
+    // ===== 委托 =====
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int QueryInterfaceFn(IntPtr self, ref Guid iid, out IntPtr result);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CreateTexture2DFn(IntPtr self, IntPtr desc, IntPtr initialData, out IntPtr texture);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CopyResourceFn(IntPtr self, IntPtr dst, IntPtr src);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int MapFn(IntPtr self, IntPtr resource, uint subresource, uint mapType,
+        uint mapFlags, out MappedSubresource mapped);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void UnmapFn(IntPtr self, IntPtr resource, uint subresource);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MappedSubresource
+    {
+        public IntPtr pData;
+        public uint RowPitch;
+        public uint DepthPitch;
+    }
+
+    /// <summary>
+    /// D3D11_TEXTURE2D_DESC（44 字节，全 4 字节字段，Pack=4 保证无隐式填充）。
+    ///   UINT Width, Height, MipLevels, ArraySize;
+    ///   DXGI_FORMAT Format (enum = 4);
+    ///   DXGI_SAMPLE_DESC { UINT Count; UINT Quality; }
+    ///   D3D11_USAGE Usage (enum = 4);
+    ///   UINT BindFlags, CPUAccessFlags, MiscFlags;
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct Texture2DDesc
+    {
+        public uint Width;
+        public uint Height;
+        public uint MipLevels;
+        public uint ArraySize;
+        public uint Format;
+        public uint SampleCount;
+        public uint SampleQuality;
+        public uint Usage;
+        public uint BindFlags;
+        public uint CPUAccessFlags;
+        public uint MiscFlags;
+    }
+
+    /// <summary>D3D11 设备 + 立即上下文。</summary>
+    public sealed class Device : IDisposable
+    {
+        public IntPtr Handle { get; }
+        public IntPtr Context { get; }
+
+        private Device(IntPtr device, IntPtr context)
+        {
+            Handle = device;
+            Context = context;
+        }
+
+        public static Device Create()
+        {
+            var hr = D3D11CreateDevice(
+                IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                IntPtr.Zero, 0, D3D11_SDK_VERSION,
+                out var device, out _, out var context);
+            if (hr < 0) throw new COMException($"D3D11CreateDevice 失败 (0x{hr:X8})", hr);
+            return new Device(device, context);
+        }
+
+        /// <summary>取 IDXGIDevice（用于创建 WinRT IDirect3DDevice）。</summary>
+        public IntPtr QueryDxgiDevice()
+        {
+            var iid = new Guid("54EC77FA-1377-44E6-8C32-88FD5F44C84C"); // IDXGIDevice
+            var fn = GetFn<QueryInterfaceFn>(Handle, 0);
+            var hr = fn(Handle, ref iid, out var result);
+            if (hr < 0) throw new COMException($"QueryInterface(IDXGIDevice) 失败 (0x{hr:X})", hr);
+            return result;
+        }
+
+        /// <summary>创建 staging 纹理（CPU 可读）。</summary>
+        public IntPtr CreateStagingTexture(int width, int height)
+        {
+            var desc = new Texture2DDesc
+            {
+                Width = (uint)width,
+                Height = (uint)height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleCount = 1,
+                SampleQuality = 0,
+                Usage = D3D11_USAGE_STAGING,
+                BindFlags = 0,
+                CPUAccessFlags = D3D11_CPU_ACCESS_READ,
+                MiscFlags = 0
+            };
+            var size = Marshal.SizeOf<Texture2DDesc>();
+            if (size != 44) throw new InvalidOperationException($"Texture2DDesc 大小异常: {size}（应为 44）");
+            var pDesc = Marshal.AllocHGlobal(size);
+            try
+            {
+                Marshal.StructureToPtr(desc, pDesc, false);
+                // ID3D11Device::CreateTexture2D 的槽位是 5（不是 40）
+                // vtable: 0=QI 1=AddRef 2=Release 3=GetDeviceRemovedReason
+                //         4=GetImmediateContext 5=SetExceptionMode 6=GetExceptionMode
+                //         7=CheckCounterInfo 8=CheckCounter 9=CreateBuffer 10=CreateTexture1D
+                //         11=CreateTexture2D ... 实际是 11
+                var fn = GetFn<CreateTexture2DFn>(Handle, 11);
+                var hr = fn(Handle, pDesc, IntPtr.Zero, out var tex);
+                if (hr < 0) throw new COMException($"CreateTexture2D 失败 (0x{hr:X8})", hr);
+                return tex;
+            }
+            finally { Marshal.FreeHGlobal(pDesc); }
+        }
+
+        public void CopyResource(IntPtr dst, IntPtr src)
+        {
+            var fn = GetFn<CopyResourceFn>(Context, 49);
+            fn(Context, dst, src);
+        }
+
+        public MappedSubresource Map(IntPtr resource)
+        {
+            var fn = GetFn<MapFn>(Context, 14);
+            var hr = fn(Context, resource, 0, D3D11_MAP_READ, 0, out var mapped);
+            if (hr < 0) throw new COMException($"Map 失败 (0x{hr:X})", hr);
+            return mapped;
+        }
+
+        public void Unmap(IntPtr resource)
+        {
+            var fn = GetFn<UnmapFn>(Context, 15);
+            fn(Context, resource, 0);
+        }
+
+        public void Dispose()
+        {
+            if (Context != IntPtr.Zero) Marshal.Release(Context);
+            if (Handle != IntPtr.Zero) Marshal.Release(Handle);
+        }
+    }
+
+    /// <summary>从 IDirect3DSurface 拿 ID3D11Texture2D。</summary>
+    public static IntPtr GetTexture2D(IntPtr surface)
+    {
+        // IDirect3DDxgiInterfaceAccess: 6 = GetInterface
+        var iid = new Guid("6F15AAF2-D208-4E89-9AB4-489535D34F9C"); // ID3D11Texture2D
+        var vtable = Marshal.ReadIntPtr(surface);
+        var fnPtr = Marshal.ReadIntPtr(vtable, 6 * IntPtr.Size);
+        var fn = Marshal.GetDelegateForFunctionPointer<GetInterfaceFn>(fnPtr);
+        var hr = fn(surface, ref iid, out var tex);
+        if (hr < 0) throw new COMException($"IDXGIInterfaceAccess.GetInterface 失败 (0x{hr:X})", hr);
+        return tex;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetInterfaceFn(IntPtr self, ref Guid iid, out IntPtr result);
+
+    private static T GetFn<T>(IntPtr obj, int slot) where T : Delegate
+    {
+        if (obj == IntPtr.Zero) throw new InvalidOperationException("接口指针为空");
+        var vtbl = Marshal.ReadIntPtr(obj);
+        var fnPtr = Marshal.ReadIntPtr(vtbl, slot * IntPtr.Size);
+        return Marshal.GetDelegateForFunctionPointer<T>(fnPtr);
+    }
+}
