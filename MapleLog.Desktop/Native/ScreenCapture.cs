@@ -47,6 +47,9 @@ public sealed class ScreenCapture : IDisposable
     private const double BlackRatioThreshold = 0.995;
 
     public event Action<byte[], int>? FrameAvailable;
+    // 订阅者须在回调内同步取走像素，不得跨线程持有 Rust 句柄。
+    internal event Action<RustCapture>? RgbaAvailable;
+    internal volatile bool RequestRgba;
     public event Action<string>? CaptureFailed;
 
     public void Start(WindowEnumerator.WindowInfo window)
@@ -87,18 +90,33 @@ public sealed class ScreenCapture : IDisposable
         }
     }
 
-    /// <summary>Rust WGC 数据泵：把 DLL 产出的 PNG 转发给订阅者。</summary>
+    /// <summary>Rust WGC 数据泵。只有抓帧线程切换格式和读取像素。</summary>
     private void RustCaptureLoop(RustCapture rust)
     {
         var frameCount = 0;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var lastErr = "";
+        var raw = RequestRgba && RgbaAvailable != null && rust.TrySetRgba(true);
+        if (RequestRgba && !raw) BridgeLog.Write("当前截屏模块不支持 RGBA，使用 PNG");
+        uint lastRaw = 0;
         while (_running && rust.IsRunning)
         {
             try
             {
-                var png = rust.TryGetFrame();
-                if (png != null && png.Length > 0)
+                if (raw && !RequestRgba)
+                {
+                    rust.TrySetRgba(false);
+                    raw = false;
+                    BridgeLog.Write("Rust WGC 恢复 PNG");
+                }
+                var current = raw ? rust.FrameCount : 0;
+                if (raw && current != lastRaw)
+                {
+                    lastRaw = current;
+                    frameCount++;
+                    RgbaAvailable?.Invoke(rust);
+                }
+                else if (!raw && rust.TryGetFrame() is { Length: > 0 } png)
                 {
                     if (sw.ElapsedMilliseconds > 0 && frameCount == 0)
                     {
