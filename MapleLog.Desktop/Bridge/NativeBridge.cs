@@ -206,7 +206,12 @@ public sealed class NativeBridge : IDisposable
             case "startCapture":
                 if (IsCaptureSite(e.Source) && ReadCaptureId(msg) is { } startedId)
                     HandleStart(startedId, msg.TryGetProperty("sharedFrames", out var shared) &&
-                        shared.ValueKind == JsonValueKind.True);
+                        shared.ValueKind == JsonValueKind.True, ReadFrameRate(msg) ?? 0.5);
+                break;
+            case "setCaptureRate":
+                if (IsCaptureSite(e.Source) && ReadCaptureId(msg) is { } rateId &&
+                    rateId == _captureId && ReadFrameRate(msg) is { } fps)
+                    _capture.SetFrameRate(fps);
                 break;
             case "stopCapture":
                 if (IsCaptureSite(e.Source) && ReadCaptureId(msg) is { } stoppedId && stoppedId == _captureId)
@@ -535,6 +540,10 @@ public sealed class NativeBridge : IDisposable
         msg.TryGetProperty("captureId", out var id) && id.ValueKind == JsonValueKind.String
             ? id.GetString() : null;
 
+    private static double? ReadFrameRate(JsonElement msg) =>
+        msg.TryGetProperty("fps", out var fps) && fps.ValueKind == JsonValueKind.Number &&
+        fps.TryGetDouble(out var value) && double.IsFinite(value) && value > 0 ? value : null;
+
     private void StopCapture()
     {
         _captureId = null;
@@ -544,7 +553,7 @@ public sealed class NativeBridge : IDisposable
         _capture.RequestRgba = false;
     }
 
-    private void HandleStart(string captureId, bool sharedFrames)
+    private void HandleStart(string captureId, bool sharedFrames, double fps)
     {
         if (_disposed || captureId.Length == 0 || captureId == _captureId) return;
         StopCapture();
@@ -568,6 +577,7 @@ public sealed class NativeBridge : IDisposable
             _capture.RequestRgba = sharedFrames && !SaveDiagnosticImages &&
                 Environment.GetEnvironmentVariable("MAPLELOG_RGBA_FRAMES") != "0";
             _captureId = captureId;
+            _capture.SetFrameRate(fps);
             _capture.Start(window);
             Reply(new { type = "captureStarted", captureId, ok = true });
         }
@@ -1039,11 +1049,55 @@ public sealed class NativeBridge : IDisposable
   const canReceiveSharedFrames = window.top === window && typeof webview?.releaseBuffer === 'function';
   let capture = null;
 
+  // 旧站点也会自动保存 default。只迁移一次，保留事件采样率及用户选择的其他档位。
+  const performanceKey = 'maple-log:performance';
+  if (webview && window.top === window && location.origin === 'https://fj.need.run') {
+    try {
+      const marker = 'maple-log:desktop-medium-v1';
+      const pref = JSON.parse(localStorage.getItem(performanceKey));
+      if (!pref || (!localStorage.getItem(marker) && pref.version === 1 && pref.tier === 'default')) {
+        localStorage.setItem(performanceKey, JSON.stringify({...pref, version:1, tier:'medium'}));
+      }
+      localStorage.setItem(marker, '1');
+    } catch (e) {} // 禁用存储或站点格式变化时仍可共享。
+  }
+
+  function frameRate(rate) {
+    const valid = n => Number.isFinite(n) && n > 0;
+    const fps = [rate, rate?.exact, rate?.ideal, rate?.max, rate?.min].find(valid);
+    if (fps === undefined) return null;
+    return Math.max(0.25, Math.min(30, fps, valid(rate?.max) ? rate.max : 30));
+  }
+
+  function setRate(session, fps) {
+    if (capture !== session || fps === null || fps === session.fps) return;
+    webview.postMessage(JSON.stringify({type:'setCaptureRate', captureId:session.id, fps}));
+    session.fps = fps;
+  }
+
+  // 当前站点的档位修改不一定触发 applyConstraints。仅在统计档位控制采集时
+  // 跟随站点自己的配置，独立的高频事件请求仍由站点合并后传入。
+  function observeTier(session) {
+    const app = window.Pinia?.getActivePinia?.()?._s?.get?.('app');
+    const tier = () => frameRate(app?.performanceConfig?.captureFpsLimit);
+    session.tierFps = tier() ?? 0.5;
+    if (!app || typeof window.Vue?.watch !== 'function') return;
+    session.unwatch = window.Vue.watch(tier, fps => {
+      if (fps === null || capture !== session) return;
+      session.tierFps = fps;
+      if (session.followsTier) {
+        setRate(session, fps);
+        session.rateConstraint = {ideal:fps, max:fps};
+      }
+    });
+  }
+
   function endCapture(session, reason, notifyHost = true) {
     if (capture !== session) return;
     capture = null;
     window.__mapleStream = null;
     clearTimeout(session.timer);
+    session.unwatch?.();
     if (session.stream) {
       for (const track of session.stream.getTracks()) {
         if (track.readyState !== 'ended') track.stop();
@@ -1069,8 +1123,25 @@ public sealed class NativeBridge : IDisposable
     else ctx.drawImage(source, 0, 0);
     if (session.stream) return;
 
-    session.stream = canvas.captureStream(4);
+    // 每次画布更新即送帧。节流只放在图像源，避免浏览器二次限速。
+    session.stream = canvas.captureStream();
     const track = session.stream.getVideoTracks()[0];
+    const apply = track.applyConstraints.bind(track);
+    const constraints = track.getConstraints.bind(track);
+    track.applyConstraints = async function(options = {}) {
+      const {frameRate:rate, ...other} = options;
+      await apply(other);
+      if (capture !== session) return;
+      const requested = frameRate(rate);
+      session.followsTier = requested === null || requested === session.tierFps;
+      setRate(session, requested ?? session.tierFps);
+      session.rateConstraint = rate == null ? null : structuredClone(rate);
+    };
+    track.getConstraints = function() {
+      const current = constraints();
+      if (session.rateConstraint != null) current.frameRate = structuredClone(session.rateConstraint);
+      return current;
+    };
     const stopTrack = track.stop.bind(track);
     track.stop = function() {
       stopTrack();
@@ -1080,6 +1151,7 @@ public sealed class NativeBridge : IDisposable
     const getSettings = track.getSettings.bind(track);
     track.getSettings = function() {
       const settings = getSettings();
+      settings.frameRate = session.fps;
       settings.displaySurface = 'window';
       settings.logicalSurface = true;
       settings.cursor = 'never';
@@ -1101,7 +1173,7 @@ public sealed class NativeBridge : IDisposable
   }
 
   if (navigator.mediaDevices && webview) {
-    navigator.mediaDevices.getDisplayMedia = function() {
+    navigator.mediaDevices.getDisplayMedia = function(options) {
       if (capture) return capture.ready;
 
       const canvas = document.createElement('canvas');
@@ -1110,6 +1182,9 @@ public sealed class NativeBridge : IDisposable
         id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
         canvas: canvas, stream: null, decoding: false
       };
+      observeTier(session);
+      session.fps = frameRate(options?.video?.frameRate) ?? session.tierFps;
+      session.followsTier = session.fps === session.tierFps;
       session.ready = new Promise((resolve, reject) => {
         session.resolve = resolve;
         session.reject = reject;
@@ -1118,7 +1193,7 @@ public sealed class NativeBridge : IDisposable
       session.timer = setTimeout(() => endCapture(session,
         '原生截屏未启动：请先在桌面端选定游戏窗口，并确保该窗口可见、未最小化'), 15000);
       try {
-        webview.postMessage(JSON.stringify({type:'startCapture', captureId:session.id, sharedFrames:canReceiveSharedFrames}));
+        webview.postMessage(JSON.stringify({type:'startCapture', captureId:session.id, sharedFrames:canReceiveSharedFrames, fps:session.fps}));
       } catch (e) {
         endCapture(session, String(e), false);
       }

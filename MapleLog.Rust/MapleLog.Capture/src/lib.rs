@@ -12,9 +12,10 @@
 //   ml_capture_stop(h);
 
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
@@ -57,6 +58,7 @@ impl Output {
 
 pub struct CaptureContext {
     stop: Arc<AtomicBool>,
+    interval_ms: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
     latest: Arc<parking_lot::Mutex<Output>>,
     /// 最近一次错误信息（UTF-8）
@@ -84,6 +86,8 @@ pub extern "C" fn ml_capture_start(hwnd: isize, interval_ms: u32) -> *mut Captur
     let width = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let height = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
+    let interval_ms = Arc::new(AtomicU32::new(interval_ms.max(33)));
+    let interval = interval_ms.clone();
     let stop2 = stop.clone();
     let latest2 = latest.clone();
     let err2 = last_error.clone();
@@ -94,7 +98,7 @@ pub extern "C" fn ml_capture_start(hwnd: isize, interval_ms: u32) -> *mut Captur
     let thread = std::thread::spawn(move || {
         capture_loop(
             HWND(hwnd as *mut core::ffi::c_void),
-            interval_ms.max(50),
+            interval,
             stop2,
             latest2,
             err2,
@@ -106,6 +110,7 @@ pub extern "C" fn ml_capture_start(hwnd: isize, interval_ms: u32) -> *mut Captur
 
     let ctx = Box::new(CaptureContext {
         stop,
+        interval_ms,
         thread: Some(thread),
         latest,
         last_error,
@@ -114,6 +119,15 @@ pub extern "C" fn ml_capture_start(hwnd: isize, interval_ms: u32) -> *mut Captur
         height,
     });
     Box::into_raw(ctx)
+}
+
+/// 不重建 WGC 会话。打断低频档的长等待，由工作线程重新计算下一帧时间。
+#[no_mangle]
+pub extern "C" fn ml_capture_set_interval(ctx: *mut CaptureContext, interval_ms: u32) {
+    if ctx.is_null() { return; }
+    let ctx = unsafe { &*ctx };
+    ctx.interval_ms.store(interval_ms.max(33), Ordering::Release);
+    if let Some(t) = &ctx.thread { t.thread().unpark(); }
 }
 
 /// 切换时丢弃旧格式的待发送帧。旧版调用方无需调用，仍然读取 PNG。
@@ -196,7 +210,7 @@ pub extern "C" fn ml_capture_stop(ctx: *mut CaptureContext) {
     let ctx = unsafe { Box::from_raw(ctx) };
     ctx.stop.store(true, Ordering::SeqCst);
     if let Some(t) = ctx.thread {
-        // thread 在 Drop 中 join 会阻塞，这里给 2 秒
+        t.thread().unpark();
         let _ = t.join();
     }
 }
@@ -266,9 +280,19 @@ fn export_string(s: Option<String>) -> *mut u8 {
     }
 }
 
+// 从上次取帧的起点计时，避免把像素转换和编码耗时叠加到每个间隔。
+fn wait_for_frame(last: Instant, interval_ms: &AtomicU32, stop: &AtomicBool) -> bool {
+    while !stop.load(Ordering::Acquire) {
+        let period = Duration::from_millis(interval_ms.load(Ordering::Acquire) as u64);
+        let Some(remaining) = period.checked_sub(last.elapsed()) else { return true };
+        std::thread::park_timeout(remaining);
+    }
+    false
+}
+
 fn capture_loop(
     hwnd: HWND,
-    interval_ms: u32,
+    interval_ms: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     latest: Arc<parking_lot::Mutex<Output>>,
     last_error: Arc<parking_lot::Mutex<Option<String>>>,
@@ -396,13 +420,25 @@ fn capture_loop(
         let w = size.Width as usize;
         let h = size.Height as usize;
         let mut rgba = Vec::new();
-        while !stop.load(Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_millis(interval_ms as u64));
-
+        // 第一帧无需等待整个采样周期，帧池刚创建时短暂重试。
+        let mut last = None;
+        while !stop.load(Ordering::Acquire) {
+            if let Some(at) = last {
+                if !wait_for_frame(at, &interval_ms, &stop) { break; }
+            }
+            let now = Instant::now();
             let frame = match pool.TryGetNextFrame() {
                 Ok(f) => f,
-                Err(_) => continue,
+                Err(_) => {
+                    if last.is_none() {
+                        std::thread::park_timeout(Duration::from_millis(33));
+                    } else {
+                        last = Some(now);
+                    }
+                    continue;
+                }
             };
+            last = Some(now);
             let surface = match frame.Surface() {
                 Ok(s) => s,
                 Err(_) => continue,
@@ -471,6 +507,26 @@ fn encode_png(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{copy_bgra_to_rgba, encode_png, Output};
+
+    #[test]
+    fn slow_capture_can_speed_up_and_stop_without_waiting_four_seconds() {
+        use super::{wait_for_frame, AtomicBool, AtomicU32, Duration, Instant, Ordering};
+        for stopping in [false, true] {
+            let interval = AtomicU32::new(4000);
+            let stop = AtomicBool::new(false);
+            let now = Instant::now();
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| wait_for_frame(now, &interval, &stop));
+                std::thread::sleep(Duration::from_millis(10));
+                if stopping { stop.store(true, Ordering::Release); }
+                else { interval.store(33, Ordering::Release); }
+                waiter.thread().unpark();
+                assert_eq!(waiter.join().unwrap(), !stopping);
+            });
+            if !stopping { assert!(now.elapsed() >= Duration::from_millis(33)); }
+            assert!(now.elapsed() < Duration::from_secs(2));
+        }
+    }
 
     #[test]
     fn rgba_requires_exact_size_and_is_consumed_once() {

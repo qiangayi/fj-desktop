@@ -34,7 +34,7 @@ internal static class Program
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Startup += async (_, _) =>
         {
-            try { await Run(count, args.Contains("--reverse")); app.Shutdown(0); }
+            try { await Run(count, args.Contains("--reverse"), args.Contains("--rates")); app.Shutdown(0); }
             catch (Exception ex) { Console.Error.WriteLine(ex); app.Shutdown(1); }
         };
         return app.Run();
@@ -76,7 +76,7 @@ internal static class Program
         return image;
     }
 
-    private static async Task Run(int count, bool reverse)
+    private static async Task Run(int count, bool reverse, bool rates)
     {
         var dir = Directory.CreateTempSubdirectory("MapleLog-FrameBench-");
         BridgeLog.LogPath = Path.Combine(dir.FullName, "bridge.log");
@@ -125,6 +125,11 @@ internal static class Program
             };
             core.Navigate("https://fj.need.run/");
             await loaded.Task.WaitAsync(TimeSpan.FromSeconds(12));
+            if (rates)
+            {
+                await CheckRates(core);
+                return;
+            }
             var modes = reverse ? new[] { "rgba", "png", "png", "rgba", "reject" }
                                 : new[] { "png", "rgba", "rgba", "png", "reject" };
             foreach (var mode in modes)
@@ -143,7 +148,8 @@ internal static class Program
             await Task.WhenAny(exited.Task, Task.Delay(3500));
             if (File.Exists(BridgeLog.LogPath))
                 foreach (var line in File.ReadLines(BridgeLog.LogPath).Where(s =>
-                    s.Contains("已推送") || s.Contains("失败") || s.Contains("恢复 PNG") || s.Contains("异常") || s.Contains("数据泵退出")))
+                    s.Contains("已推送") || s.Contains("失败") || s.Contains("恢复 PNG") || s.Contains("异常") ||
+                    s.Contains("截屏间隔") || s.Contains("数据泵退出")))
                     Console.WriteLine(line);
             for (int i = 0; i < 10; i++)
             {
@@ -151,6 +157,69 @@ internal static class Program
                 catch (IOException) when (i < 9) { await Task.Delay(300); }
             }
         }
+    }
+
+    private static async Task CheckRates(CoreWebView2 core)
+    {
+        const string key = "maple-log:performance";
+        async Task CheckTier(string expected, bool checkEvents = true)
+        {
+            var json = await core.ExecuteScriptAsync($"JSON.parse(localStorage.getItem('{key}'))");
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.GetProperty("tier").GetString() != expected ||
+                (checkEvents && doc.RootElement.GetProperty("eventCaptureFps").GetInt32() != 10))
+                throw new Exception($"档位保存失败 {json}");
+        }
+        await CheckTier("medium", false);
+        // 模拟旧站点自动写入的默认档，随后手动选择的默认档必须保留。
+        await core.ExecuteScriptAsync("localStorage.removeItem('maple-log:desktop-medium-v1')");
+        foreach (var (tier, expected) in new[] { ("default", "medium"), ("high", "high"), ("default", "default") })
+        {
+            await core.ExecuteScriptAsync($$"""
+                localStorage.setItem('{{key}}', JSON.stringify({version:1,tier:'{{tier}}',eventCaptureFps:10}));
+                """);
+            var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnLoaded(object? sender, CoreWebView2NavigationCompletedEventArgs e) => loaded.TrySetResult();
+            core.NavigationCompleted += OnLoaded;
+            try { core.Reload(); await loaded.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+            finally { core.NavigationCompleted -= OnLoaded; }
+            await CheckTier(expected);
+        }
+
+        // 对实际到达的画面计时，不能只核对 track.getSettings() 中的请求值。
+        var arrivals = new List<double>();
+        var clock = Stopwatch.StartNew();
+        void Received(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            using var msg = JsonDocument.Parse(e.TryGetWebMessageAsString());
+            if (msg.RootElement.GetProperty("type").GetString() == "sharedFrameDone" &&
+                msg.RootElement.GetProperty("ok").GetBoolean()) arrivals.Add(clock.Elapsed.TotalSeconds);
+        }
+        core.WebMessageReceived += Received;
+        try
+        {
+            async Task Check(double target, int periods, string command)
+            {
+                arrivals.Clear();
+                await core.ExecuteScriptAsync(command);
+                // 测 N 个间隔需要 N+1 帧，降速后第一帧本身也可能等待完整周期。
+                var deadline = clock.Elapsed.TotalSeconds + (periods + 1) / target + 2;
+                while (arrivals.Count <= periods && clock.Elapsed.TotalSeconds < deadline) await Task.Delay(25);
+                if (arrivals.Count <= periods) throw new Exception($"{target} FPS 等待超时，共 {arrivals.Count} 帧");
+                var actual = periods / (arrivals[periods] - arrivals[0]);
+                Console.WriteLine($"target={target} measured={actual:F2} fps");
+                if (Math.Abs(actual - target) > target * 0.2) throw new Exception("实际帧率偏差超过 20%");
+            }
+            const string track = "video().srcObject.getVideoTracks()[0]";
+            await Check(0.5, 2, "beginTest('rgba', 0.5)");
+            await Check(8, 12, track + ".applyConstraints({frameRate:{ideal:8,max:8}})");
+            await Check(1, 2, track + ".applyConstraints({frameRate:1})");
+            await Check(0.25, 1, track + ".applyConstraints({frameRate:{max:0.25}})");
+            await Check(4, 6, track + ".applyConstraints({frameRate:{ideal:4}})");
+            await core.ExecuteScriptAsync(track + ".stop(); video().srcObject=null");
+            Console.WriteLine("PASS performance tiers and live capture rates");
+        }
+        finally { core.WebMessageReceived -= Received; }
     }
 
     private static (double Cpu, double MiB) Sample(CoreWebView2Environment env)
@@ -231,9 +300,9 @@ internal static class Program
             return result;
           };
         }
-        function beginTest(mode) {
+        function beginTest(mode, fps = 2) {
           draws = []; test = mode; window.digest = '';
-          navigator.mediaDevices.getDisplayMedia({video:true}).then(s => video().srcObject = s);
+          navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:fps}}}).then(s => video().srcObject = s);
         }
         function endTest() {
           const v = video(), w = canvas.width, h = canvas.height;
