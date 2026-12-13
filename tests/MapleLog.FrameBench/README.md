@@ -16,6 +16,8 @@ dotnet build tests/MapleLog.FrameBench -c Debug
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --settings
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --ocr
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --rates
+dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --events --monitor
+dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --events --monitor --reverse
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build
 dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --reverse
 ```
@@ -24,11 +26,24 @@ dotnet run --project tests/MapleLog.FrameBench -c Debug --no-build -- --reverse
 
 - `--settings` 在独立临时目录中打开离屏 WPF 设置窗口，检查默认值、诊断模式切换、保存与取消、重启生效、环境变量覆盖、损坏配置和写入失败。可追加 `--preview <文件路径.png>` 导出设置窗口的实际渲染图。此项不启动网页或采集游戏画面。
 - `--ocr` 使用本地测试页和两张合成数字图。检查网页初始化时能获取字典、原生模型按需加载、两次并发请求只加载一次且各自收到正确结果。可另建临时副本，保留字典并用无效的模型文件模拟启动失败，在副本中运行 `MapleLog.FrameBench.exe --ocr --expect-fallback`。测试 Worker 只检查回退时是否收到初始化和原图，不执行网页模型推理。
-- `--rates` 单独检查首次使用的中档、手动切换后的设置保留，以及同一视频流内的调速。通过网页发回的绘制确认时间计算实际送达频率，覆盖每秒 0.5、8、1、0.25、4 帧。
+- `--rates` 检查首次使用的中档和每秒 20 帧事件采样、旧配置缺省值迁移、所有手动选择的保留，以及同一视频流内的调速。通过网页发回的绘制确认时间计算实际送达频率，覆盖每秒 0.5、8、1、0.25、4 帧。
+- `--events` 在同一路 WGC 截图中切换每秒 30、20、10 帧，`--reverse` 颠倒顺序。每档预热 1.5 秒，随后依次显示 12 个持续 600 ms、20 个持续 250 ms、12 个持续 80 ms 的数字。识别区域外另放序号标记，区分漏帧与 OCR 错误，数据只取自传到网页的画面。`--monitor` 额外等待满一分钟，检查定时和停截日志。
 - 传输格式对照显式请求每秒 2 帧，保持旧基准的采集频率。默认按 PNG、RGBA、RGBA、PNG 顺序启停，`--reverse` 交换顺序。每段预热 4 帧，随后测量 24 帧。使用 `--quick` 可缩短到 3 帧做功能检查。
 - 每段结束检查视频流播放和分辨率。将 Canvas 读回，仅屏蔽右下角变化区域，与源图独立计算的 SHA-256 比对。最后强制一次 RGBA 绘制失败，检查自动回退后的视频流和像素。
 - CPU 时间合计测试进程和该配置下的 WebView2 进程，包含测试源开销。网页时间从收到共享缓冲区事件算到画布绘制调用返回，包含 PNG 解码，不含 GPU 最终呈现。私有内存在每段测量起止时取样。
 - 传帧基准和 `--rates` 在默认设置下还会检查原生模型未被提前加载。测试页不创建业务记录，也不测真实游戏帧率、GPU 占用及长时间运行的内存变化。
+
+## 2026-12-13 事件采样对照
+
+Windows x64、24 个逻辑处理器，WebView2 158.0.4370.61，2560×1440 整帧 RGBA，软件渲染。通过本地测试页调用原生 OCR，输入为合成的 6 位数字。每档计时 15.8 秒。下表为三轮包含全部三个档位的对照，按 10→20→30、30→20→10、10→20→30 的顺序执行。首轮尚未接入性能日志，第二轮在对照结束后发现定时采样后不足 0.1 秒停截时缺少结束标记，第三轮修复后通过。CPU 包含图案生成、截屏、传输、OCR 及 WebView2 进程，以整机为分母。
+
+| 目标帧/秒 | 实际绘制帧/秒均值 | 三轮 CPU | CPU 均值 | 600 ms | 250 ms | 80 ms |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 30 | 21.50 | 3.499%、3.506%、3.152% | 3.39% | 36/36 | 60/60 | 36/36 |
+| 20 | 16.13 | 2.686%、2.742%、2.983% | 2.80% | 36/36 | 60/60 | 36/36 |
+| 10 | 9.21 | 1.882%、1.804%、1.792% | 1.83% | 36/36 | 60/60 | 24/36 |
+
+每秒 20 帧的 CPU 均值比 30 帧低约 17%，对照中所有数字均正确读到。10 帧下每轮漏掉 4 条 80 ms 提示。三档的进程私有内存范围重叠，本测试不能证明节省内存。序号标记只用来检测提示出现，未运行站点真实拾取定位、滚动去重或聊天解析，不能据此推定真实游戏的拾取准确率。
 
 ## 2026-12-13 软件渲染与原生 OCR 按需加载对照
 

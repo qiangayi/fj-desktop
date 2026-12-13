@@ -84,6 +84,7 @@ internal static class Program
     private static async Task Run(int count, string[] args)
     {
         bool checkOcr = args.Contains("--ocr");
+        bool checkEvents = args.Contains("--events");
         var dir = Directory.CreateTempSubdirectory("MapleLog-FrameBench-");
         BridgeLog.LogPath = Path.Combine(dir.FullName, "bridge.log");
         Environment.SetEnvironmentVariable("MAPLELOG_SAVE_DIAGNOSTIC_IMAGES", "0");
@@ -95,7 +96,7 @@ internal static class Program
             !SetWindowPos(source, 1, 0, 0, W, H, 0x50)) throw new System.ComponentModel.Win32Exception();
         using var pattern = Pattern(out string expected);
         var step = 0;
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(checkEvents ? 16 : 100) };
         timer.Tick += (_, _) => {
             using var g = Graphics.FromHwnd(source);
             if (++step <= 4) g.DrawImageUnscaled(pattern, 0, 0);
@@ -120,7 +121,7 @@ internal static class Program
             core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
             core.WebResourceRequested += (_, e) =>
             {
-                bool worker = checkOcr && e.Request.Uri == OcrChecks.WorkerUrl;
+                bool worker = (checkOcr || checkEvents) && e.Request.Uri == OcrChecks.WorkerUrl;
                 var content = worker ? OcrChecks.Worker : "<!doctype html><video muted autoplay></video>";
                 var type = worker ? "application/javascript" : "text/html";
                 e.Response = env.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(content)),
@@ -137,6 +138,11 @@ internal static class Program
             };
             core.Navigate("https://fj.need.run/");
             await loaded.Task.WaitAsync(TimeSpan.FromSeconds(12));
+            if (checkEvents)
+            {
+                await EventChecks.Run(core, env, source, args.Contains("--reverse"), args.Contains("--monitor"));
+                return;
+            }
             if (checkOcr)
             {
                 await OcrChecks.Run(core, args.Contains("--expect-fallback"));
@@ -181,28 +187,30 @@ internal static class Program
     private static async Task CheckRates(CoreWebView2 core)
     {
         const string key = "maple-log:performance";
-        async Task CheckTier(string expected, bool checkEvents = true)
+        async Task CheckTier(string expected, int events)
         {
             var json = await core.ExecuteScriptAsync($"JSON.parse(localStorage.getItem('{key}'))");
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.GetProperty("tier").GetString() != expected ||
-                (checkEvents && doc.RootElement.GetProperty("eventCaptureFps").GetInt32() != 10))
+                doc.RootElement.GetProperty("eventCaptureFps").GetInt32() != events)
                 throw new Exception($"档位保存失败 {json}");
         }
-        await CheckTier("medium", false);
+        await CheckTier("medium", 20);
         // 模拟旧站点自动写入的默认档，随后手动选择的默认档必须保留。
         await core.ExecuteScriptAsync("localStorage.removeItem('maple-log:desktop-medium-v1')");
-        foreach (var (tier, expected) in new[] { ("default", "medium"), ("high", "high"), ("default", "default") })
+        foreach (var (tier, expected, events) in new[] {
+            ("default", "medium", 10), ("high", "high", 30), ("default", "default", 4),
+            ("medium", "medium", 0), ("low", "low", 8), ("ultra", "ultra", 20) })
         {
             await core.ExecuteScriptAsync($$"""
-                localStorage.setItem('{{key}}', JSON.stringify({version:1,tier:'{{tier}}',eventCaptureFps:10}));
+                localStorage.setItem('{{key}}', JSON.stringify({version:1,tier:'{{tier}}',eventCaptureFps:{{events}}||undefined}));
                 """);
             var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             void OnLoaded(object? sender, CoreWebView2NavigationCompletedEventArgs e) => loaded.TrySetResult();
             core.NavigationCompleted += OnLoaded;
             try { core.Reload(); await loaded.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
             finally { core.NavigationCompleted -= OnLoaded; }
-            await CheckTier(expected);
+            await CheckTier(expected, events == 0 ? 20 : events);
         }
 
         // 对实际到达的画面计时，不能只核对 track.getSettings() 中的请求值。
@@ -241,7 +249,7 @@ internal static class Program
         finally { core.WebMessageReceived -= Received; }
     }
 
-    private static (double Cpu, double MiB) Sample(CoreWebView2Environment env)
+    internal static (double Cpu, double MiB) Sample(CoreWebView2Environment env)
     {
         double cpu = 0, memory = 0;
         foreach (int id in env.GetProcessInfos().Select(p => p.ProcessId).Append(Environment.ProcessId).Distinct())

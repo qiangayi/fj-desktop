@@ -29,26 +29,26 @@ internal static class OcrChecks
             throw new Exception("尚无识别请求就加载了模型");
     }
 
-    internal static async Task Run(CoreWebView2 core, bool fallback)
+    private static async Task<JsonElement> Evaluate(CoreWebView2 core, string expression)
     {
-        async Task<JsonElement> Evaluate(string expression)
+        await core.ExecuteScriptAsync("window.result = null; (" + expression +
+            ").then(x => window.result=x, e => window.result={error:String(e)})");
+        for (int i = 0; i < 240; i++)
         {
-            await core.ExecuteScriptAsync("window.result = null; (" + expression +
-                ").then(x => window.result=x, e => window.result={error:String(e)})");
-            for (int i = 0; i < 240; i++)
+            var result = await core.ExecuteScriptAsync("window.result");
+            if (result != "null")
             {
-                var result = await core.ExecuteScriptAsync("window.result");
-                if (result != "null")
-                {
-                    var value = JsonSerializer.Deserialize<JsonElement>(result);
-                    if (value.TryGetProperty("error", out var error)) throw new Exception(error.GetString());
-                    return value;
-                }
-                await Task.Delay(50);
+                var value = JsonSerializer.Deserialize<JsonElement>(result);
+                if (value.TryGetProperty("error", out var error)) throw new Exception(error.GetString());
+                return value;
             }
-            throw new TimeoutException("OCR 测试没有收到响应");
+            await Task.Delay(50);
         }
+        throw new TimeoutException("OCR 测试没有收到响应");
+    }
 
+    internal static async Task Initialize(CoreWebView2 core)
+    {
         await core.ExecuteScriptAsync($$"""
             window.worker = new Worker('{{WorkerUrl}}');
             window.send = (requestId,type,payload) => new Promise((resolve,reject) => {
@@ -72,7 +72,7 @@ internal static class OcrChecks
               return payload[0].items.map(item=>item.text).join('').replace(/\s/g,'');
             };
             """);
-        var init = await Evaluate("""
+        var init = await Evaluate(core, """
             send(1,'init',{options:{pipelineConfig:{
               pipelineName:'OCR',raw:{use_doc_preprocessor:false,use_textline_orientation:false},
               pipelineBatchSize:1,textDetectionBatchSize:1,textRecognitionBatchSize:1,
@@ -83,9 +83,13 @@ internal static class OcrChecks
         if (init.GetProperty("backend").GetString() != "native" || init.GetProperty("dict").GetInt32() != 18709)
             throw new Exception("网页初始化元数据不匹配");
         AssertNoPreload();
+    }
 
+    internal static async Task Run(CoreWebView2 core, bool fallback)
+    {
+        await Initialize(core);
         var timer = System.Diagnostics.Stopwatch.StartNew();
-        var pair = await Evaluate("""
+        var pair = await Evaluate(core, """
             Promise.all([predict(2,'123456'),predict(3,'789012')]).then(([a,b])=>({a,b}))
             """);
         timer.Stop();

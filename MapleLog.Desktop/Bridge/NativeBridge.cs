@@ -27,6 +27,7 @@ public sealed class NativeBridge : IDisposable
     private readonly CoreWebView2 _core;
     private readonly Window _owner;
     private readonly ScreenCapture _capture;
+    private readonly PerformanceLog _performance;
     private readonly SettingsStore _settings;
     private readonly DesktopOptions _options;
     private readonly Dispatcher _dispatcher;
@@ -97,6 +98,7 @@ public sealed class NativeBridge : IDisposable
         _widgetVisibilityTimer.Tick += (_, _) => UpdateWidgetVisibility();
 
         BridgeLog.Reset();
+        _performance = new PerformanceLog(core.Environment, _dispatcher, () => _frameCount);
         BridgeLog.Write($"NativeBridge 初始化完成；有窗口设置={_settings.SelectedWindow != null}");
         if (_settings.SelectedWindow is { } sw)
         {
@@ -216,7 +218,10 @@ public sealed class NativeBridge : IDisposable
             case "setCaptureRate":
                 if (IsCaptureSite(e.Source) && ReadCaptureId(msg) is { } rateId &&
                     rateId == _captureId && ReadFrameRate(msg) is { } fps)
+                {
                     _capture.SetFrameRate(fps);
+                    _performance.SetTarget(fps);
+                }
                 break;
             case "stopCapture":
                 if (IsCaptureSite(e.Source) && ReadCaptureId(msg) is { } stoppedId && stoppedId == _captureId)
@@ -553,6 +558,7 @@ public sealed class NativeBridge : IDisposable
         _sharedFrames = false;
         _awaitingSharedFrame = 0;
         _capture.Stop();
+        _performance.StopCapture();
         _capture.RequestRgba = false;
     }
 
@@ -580,6 +586,7 @@ public sealed class NativeBridge : IDisposable
             _capture.RequestRgba = sharedFrames && _settings.ActiveOptions.UseRgba;
             _captureId = captureId;
             _capture.SetFrameRate(fps);
+            _performance.StartCapture(fps);
             _capture.Start(window);
             Reply(new { type = "captureStarted", captureId, ok = true });
         }
@@ -602,6 +609,7 @@ public sealed class NativeBridge : IDisposable
 
     private async void QueueFrame(byte[]? buffer, int length, RustCapture? rust)
     {
+        _performance.CountFrame();
         var captureId = _captureId;
         if (_disposed || captureId == null || Interlocked.CompareExchange(ref _postPending, 1, 0) != 0) return;
 
@@ -1017,6 +1025,7 @@ public sealed class NativeBridge : IDisposable
         _widgetProbe.SnapshotUpdated -= OnWidgetSnapshot;
         ResetWidget();
         _capture.Dispose();
+        _performance.Dispose();
         _core.WebMessageReceived -= OnWebMessage;
         _core.ContentLoading -= OnWidgetDocumentLoading;
         _core.ProcessFailed -= OnWidgetProcessFailed;
@@ -1039,16 +1048,20 @@ public sealed class NativeBridge : IDisposable
   const canReceiveSharedFrames = window.top === window && typeof webview?.releaseBuffer === 'function';
   let capture = null;
 
-  // 旧站点也会自动保存 default。只迁移一次，保留事件采样率及用户选择的其他档位。
+  // 普通识别和事件采样各自初始化。保留网页明确保存的采样率（包括 30），不限制后续调速。
   const performanceKey = 'maple-log:performance';
   if (webview && window.top === window && location.origin === 'https://fj.need.run') {
     try {
       const marker = 'maple-log:desktop-medium-v1';
       const pref = JSON.parse(localStorage.getItem(performanceKey));
-      if (!pref || (!localStorage.getItem(marker) && pref.version === 1 && pref.tier === 'default')) {
-        localStorage.setItem(performanceKey, JSON.stringify({...pref, version:1, tier:'medium'}));
+      if (pref === null || pref?.version === 1) {
+        const next = pref ? {...pref} : {version:1, tier:'medium'};
+        if (!localStorage.getItem(marker) && next.tier === 'default') next.tier = 'medium';
+        if (next.eventCaptureFps == null) next.eventCaptureFps = 20;
+        if (pref?.tier !== next.tier || pref?.eventCaptureFps !== next.eventCaptureFps)
+          localStorage.setItem(performanceKey, JSON.stringify(next));
+        localStorage.setItem(marker, '1');
       }
-      localStorage.setItem(marker, '1');
     } catch (e) {} // 禁用存储或站点格式变化时仍可共享。
   }
 
