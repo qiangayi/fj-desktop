@@ -29,10 +29,11 @@ public sealed class NativeBridge : IDisposable
     private readonly ScreenCapture _capture;
     private readonly SettingsStore _settings;
     private readonly Dispatcher _dispatcher;
-    private readonly object _lock = new();
     private readonly object _ocrUseLock = new();
-    private OcrEngine? _ocr;
-    private string? _browserOcrInitJson;
+    private static readonly string ModelDir = Path.Combine(AppContext.BaseDirectory, "Models");
+    private readonly Lazy<OcrEngine?> _ocr = new(LoadOcr);
+    private readonly Lazy<Task<string?>> _browserOcrInit = new(() =>
+        Task.Run(() => BuildBrowserOcrInit(ModelDir)));
     private int _frameCount;
     private int _postPending;
     private volatile string? _captureId;
@@ -104,7 +105,15 @@ public sealed class NativeBridge : IDisposable
             BridgeLog.Write($"  已存选择: 0x{sw.Handle.ToInt64():X} \"{sw.Title}\" [{sw.ProcessName}]");
         }
 
-        InitOcrAsync();
+        if (Environment.GetEnvironmentVariable("MAPLELOG_LAZY_NATIVE_OCR") == "0")
+        {
+            _ = Task.Run(() =>
+            {
+                lock (_ocrUseLock)
+                    if (!_disposed) _ = _ocr.Value;
+            });
+        }
+        else BridgeLog.Write("原生 OCR 按需加载，等待首次识别");
     }
 
     /// <summary>在文档创建时注入桥接脚本。返回 Task 以便 await，避免 UI 线程死锁。</summary>
@@ -120,46 +129,44 @@ public sealed class NativeBridge : IDisposable
 
     // ==================== OCR 引擎加载 ====================
 
-    /// <summary>后台加载原生 OCR（模型加载较慢，放后台不阻塞 UI）。</summary>
-    private void InitOcrAsync()
+    // 仅在后台 OCR 队列或显式预热时调用。失败也只尝试一次，让网页 Worker 接续。
+    private static OcrEngine? LoadOcr()
     {
-        var modelDir = Path.Combine(AppContext.BaseDirectory, "Models");
-        BridgeLog.Write($"开始加载原生 OCR，模型目录={modelDir}");
-        Task.Run(() =>
+        BridgeLog.Write($"开始加载原生 OCR，模型目录={ModelDir}");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
         {
-            try
+            var ocr = new OcrEngine(ModelDir);
+            if (!ocr.IsReady)
             {
-                var ocr = new OcrEngine(modelDir);
-                if (!ocr.IsReady)
-                {
-                    BridgeLog.Write("原生 OCR 加载失败: " + ocr.LoadError);
-                    ocr.Dispose();
-                    return;
-                }
-                var browserInit = UseLazyBrowserOcr ? BuildBrowserOcrInit(modelDir) : null;
-                lock (_lock)
-                {
-                    if (_disposed)
-                    {
-                        ocr.Dispose();
-                        return;
-                    }
-                    _ocr = ocr;
-                    _browserOcrInitJson = browserInit;
-                }
-                BridgeLog.Write($"原生 OCR 就绪：字典 {ocr.DictSize} 字符（模型与站点同源 PP-OCRv6）");
+                BridgeLog.Write("原生 OCR 加载失败: " + ocr.LoadError);
+                ocr.Dispose();
+                return null;
             }
-            catch (Exception ex)
-            {
-                BridgeLog.Write("原生 OCR 初始化异常: " + ex);
-            }
-        });
+            BridgeLog.Write($"原生 OCR 就绪：字典 {ocr.DictSize} 字符，加载 {sw.ElapsedMilliseconds}ms");
+            return ocr;
+        }
+        catch (Exception ex)
+        {
+            BridgeLog.Write("原生 OCR 初始化异常: " + ex);
+            return null;
+        }
+    }
+
+    // init 只需要网页协议的元数据。模型文件不存在或首次加载已失败时直接使用网页 Worker。
+    private async Task ReplyOcrInitAsync(string id)
+    {
+        var config = await _browserOcrInit.Value;
+        if (_disposed || !IsCaptureSite(_core.Source)) return;
+        if (_ocr.IsValueCreated && _ocr.Value == null) config = null;
+        Reply(new { type = "ocrInitProbeResult", id, config });
     }
 
     private static string? BuildBrowserOcrInit(string modelDir)
     {
         try
         {
+            if (!OcrEngine.HasModels(modelDir)) return null;
             var dict = OcrEngine.ReadBrowserCharDict(modelDir);
             if (dict.Count != 18709 || dict.Contains("")) return null;
 
@@ -274,15 +281,13 @@ public sealed class NativeBridge : IDisposable
                 if (IsCaptureSite(e.Source)) ResetWidget();
                 break;
             case "ocrRequest":
-                HandleOcrRequest(msg);
+                if (IsCaptureSite(e.Source)) HandleOcrRequest(msg);
                 break;
             case "ocrInitProbe":
                 if (UseLazyBrowserOcr && IsCaptureSite(e.Source) &&
                     msg.TryGetProperty("id", out var probeId) && probeId.ValueKind == JsonValueKind.String)
                 {
-                    string? config;
-                    lock (_lock) { config = _ocr?.IsReady == true ? _browserOcrInitJson : null; }
-                    Reply(new { type = "ocrInitProbeResult", id = probeId.GetString(), config });
+                    _ = ReplyOcrInitAsync(probeId.GetString()!);
                 }
                 break;
             case "ocrCancel":
@@ -749,14 +754,6 @@ public sealed class NativeBridge : IDisposable
             return;
         }
 
-        OcrEngine? ocr;
-        lock (_lock) { ocr = _ocr; }
-        if (ocr == null || !ocr.IsReady)
-        {
-            ReplyOcrFailure(jobId, "原生 OCR 未就绪");
-            return;
-        }
-
         var payloads = new List<(int W, int H, string B64)>();
         foreach (var im in imgs.EnumerateArray())
         {
@@ -858,14 +855,6 @@ public sealed class NativeBridge : IDisposable
 
     private void ProcessOcrJob(OcrJob job)
     {
-        OcrEngine? ocr;
-        lock (_lock) { ocr = _ocr; }
-        if (ocr == null || !ocr.IsReady)
-        {
-            ReplyOcrFailure(job.Id, "原生 OCR 未就绪");
-            return;
-        }
-
         try
         {
             var results = new List<object>();
@@ -888,6 +877,13 @@ public sealed class NativeBridge : IDisposable
                 var png = Convert.FromBase64String(b64);
                 using var ms = new MemoryStream(png);
                 using var bmp = new Bitmap(ms);
+                var ocr = _ocr.Value;
+                if (_disposed) return;
+                if (ocr == null)
+                {
+                    ReplyOcrFailure(job.Id, "原生 OCR 加载失败");
+                    return;
+                }
                 var items = ocr.Recognize(bmp);
 
                 // 诊断：记录站点送来识别的图片尺寸与识别文字
@@ -1027,15 +1023,12 @@ public sealed class NativeBridge : IDisposable
         _core.WebMessageReceived -= OnWebMessage;
         _core.ContentLoading -= OnWidgetDocumentLoading;
         _core.ProcessFailed -= OnWidgetProcessFailed;
-        OcrEngine? ocr;
-        lock (_lock) { ocr = _ocr; _ocr = null; }
-        if (ocr != null)
+        // 和首轮加载及推理互斥。关闭未使用识别的窗口不能触发 Lazy 初始化。
+        _ = Task.Run(() =>
         {
-            _ = Task.Run(() =>
-            {
-                lock (_ocrUseLock) ocr.Dispose();
-            });
-        }
+            lock (_ocrUseLock)
+                if (_ocr.IsValueCreated) _ocr.Value?.Dispose();
+        });
     }
 
     // ==================== 注入脚本 ====================

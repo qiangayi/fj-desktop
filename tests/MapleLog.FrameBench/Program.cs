@@ -34,7 +34,7 @@ internal static class Program
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Startup += async (_, _) =>
         {
-            try { await Run(count, args.Contains("--reverse"), args.Contains("--rates")); app.Shutdown(0); }
+            try { await Run(count, args); app.Shutdown(0); }
             catch (Exception ex) { Console.Error.WriteLine(ex); app.Shutdown(1); }
         };
         return app.Run();
@@ -76,8 +76,9 @@ internal static class Program
         return image;
     }
 
-    private static async Task Run(int count, bool reverse, bool rates)
+    private static async Task Run(int count, string[] args)
     {
+        bool checkOcr = args.Contains("--ocr");
         var dir = Directory.CreateTempSubdirectory("MapleLog-FrameBench-");
         BridgeLog.LogPath = Path.Combine(dir.FullName, "bridge.log");
         Environment.SetEnvironmentVariable("MAPLELOG_SAVE_DIAGNOSTIC_IMAGES", "0");
@@ -104,17 +105,22 @@ internal static class Program
             var settings = new SettingsStore(Path.Combine(dir.FullName, "settings.json"));
             settings.SetSelected(WindowEnumerator.ListVisibleWindows().Single(w =>
                 w.Handle == source));
-            var env = await CoreWebView2Environment.CreateAsync(userDataFolder: Path.Combine(dir.FullName, "profile"));
+            var env = await MapleLog.Desktop.MainWindow.CreateWebViewEnvironmentAsync(Path.Combine(dir.FullName, "profile"));
             env.BrowserProcessExited += (_, _) => exited.TrySetResult();
             await web.EnsureCoreWebView2Async(env);
             var core = web.CoreWebView2;
             Console.WriteLine($"WebView2 {env.BrowserVersionString}, {W}x{H}, {Environment.ProcessorCount} logical CPUs");
             // 只用本地测试页，拦截所有网页请求，绝不连接线上账号或上传数据。
             core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
-            core.WebResourceRequested += (_, e) => e.Response = env.CreateWebResourceResponse(
-                new MemoryStream(Encoding.UTF8.GetBytes("<!doctype html><video muted autoplay></video>")),
-                200, "OK", "Content-Type: text/html\r\nCache-Control: no-store");
-            await core.AddScriptToExecuteOnDocumentCreatedAsync(Probe);
+            core.WebResourceRequested += (_, e) =>
+            {
+                bool worker = checkOcr && e.Request.Uri == OcrChecks.WorkerUrl;
+                var content = worker ? OcrChecks.Worker : "<!doctype html><video muted autoplay></video>";
+                var type = worker ? "application/javascript" : "text/html";
+                e.Response = env.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(content)),
+                    200, "OK", $"Content-Type: {type}\r\nCache-Control: no-store");
+            };
+            if (!checkOcr) await core.AddScriptToExecuteOnDocumentCreatedAsync(Probe);
             using var bridge = new NativeBridge(core, settings, owner);
             await bridge.InjectScriptAsync();
             var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -125,12 +131,18 @@ internal static class Program
             };
             core.Navigate("https://fj.need.run/");
             await loaded.Task.WaitAsync(TimeSpan.FromSeconds(12));
-            if (rates)
+            if (checkOcr)
             {
-                await CheckRates(core);
+                await OcrChecks.Run(core, args.Contains("--expect-fallback"));
                 return;
             }
-            var modes = reverse ? new[] { "rgba", "png", "png", "rgba", "reject" }
+            if (args.Contains("--rates"))
+            {
+                await CheckRates(core);
+                OcrChecks.AssertNoPreload();
+                return;
+            }
+            var modes = args.Contains("--reverse") ? new[] { "rgba", "png", "png", "rgba", "reject" }
                                 : new[] { "png", "rgba", "rgba", "png", "reject" };
             foreach (var mode in modes)
             {
@@ -138,6 +150,7 @@ internal static class Program
                 if (hash != expected) throw new Exception($"画布像素校验失败 {hash} != {expected}");
             }
             Console.WriteLine("PASS canvas SHA-256 " + expected);
+            OcrChecks.AssertNoPreload();
         }
         finally
         {
@@ -145,7 +158,7 @@ internal static class Program
             web.Dispose();
             owner.Close();
             DestroyWindow(source);
-            await Task.WhenAny(exited.Task, Task.Delay(3500));
+            await Task.WhenAny(exited.Task, Task.Delay(15000));
             if (File.Exists(BridgeLog.LogPath))
                 foreach (var line in File.ReadLines(BridgeLog.LogPath).Where(s =>
                     s.Contains("已推送") || s.Contains("失败") || s.Contains("恢复 PNG") || s.Contains("异常") ||
