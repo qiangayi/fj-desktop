@@ -41,6 +41,7 @@
   <!-- 图标资源 -->
   <ItemGroup>
     <Resource Include="Assets\app.ico" />
+    <Resource Include="Assets\icon-64.png" />
   </ItemGroup>
 
   <!-- 在线方案(A): 不再打包本地镜像 wwwroot，资源由真实站点提供。 -->

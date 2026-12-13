@@ -6,7 +6,7 @@ using WindowInfo = MapleLog.Desktop.Native.WindowEnumerator.WindowInfo;
 namespace MapleLog.Desktop.Bridge;
 
 /// <summary>
-/// 持久化桌面侧设置，记录已确认的窗口及其身份信息。
+/// 桌面选项与窗口身份分开保存，避免旧版本恢复窗口时覆盖新选项。
 /// </summary>
 public sealed class SettingsStore
 {
@@ -23,20 +23,53 @@ public sealed class SettingsStore
     }
 
     private readonly string _filePath;
+    private readonly string _optionsPath;
+    private readonly DesktopOptions _startup;
+    internal DesktopOptions Options { get; private set; }
+    internal DesktopOptions ActiveOptions => _startup.WithEnvironmentOverrides();
     public WindowInfo? SelectedWindow { get; private set; }
 
     public SettingsStore() : this(DefaultPath) { }
 
     internal SettingsStore(string filePath)
     {
-        _filePath = filePath;
+        _filePath = Path.GetFullPath(filePath);
+        _optionsPath = Path.Combine(Path.GetDirectoryName(_filePath)!, "desktop-options.json");
+        Options = _startup = LoadOptions();
         SelectedWindow = Load();
+    }
+
+    private DesktopOptions LoadOptions()
+    {
+        try
+        {
+            if (File.Exists(_optionsPath))
+                return JsonSerializer.Deserialize<DesktopOptions>(File.ReadAllText(_optionsPath)) ?? new();
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            BridgeLog.Write($"读取桌面设置失败，使用默认值。{ex.Message}");
+        }
+        return new();
+    }
+
+    internal bool SaveOptions(DesktopOptions options)
+    {
+        if (!WriteJson(_optionsPath, options)) return false;
+        Options = options;
+        return true;
     }
 
     public bool SetSelected(WindowInfo window)
     {
         SelectedWindow = window;
-        return Save(window);
+        return WriteJson(_filePath, new Model
+        {
+            WindowHandle = window.Handle.ToInt64(),
+            WindowTitle = window.Title,
+            ProcessName = window.ProcessName,
+            ProcessId = window.ProcessId
+        });
     }
 
     public WindowInfo? RestoreSelection(IReadOnlyList<WindowInfo> windows)
@@ -65,26 +98,19 @@ public sealed class SettingsStore
         }
     }
 
-    private bool Save(WindowInfo window)
+    private static bool WriteJson<T>(string path, T value)
     {
-        var tempPath = _filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_filePath)!);
-            var model = new Model
-            {
-                WindowHandle = window.Handle.ToInt64(),
-                WindowTitle = window.Title,
-                ProcessName = window.ProcessName,
-                ProcessId = window.ProcessId
-            };
-            File.WriteAllText(tempPath, JsonSerializer.Serialize(model));
-            File.Move(tempPath, _filePath, overwrite: true);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(tempPath, JsonSerializer.Serialize(value));
+            File.Move(tempPath, path, overwrite: true);
             return true;
         }
         catch (Exception ex)
         {
-            BridgeLog.Write($"保存窗口设置失败: {ex.Message}");
+            BridgeLog.Write($"保存 {Path.GetFileName(path)} 失败。{ex.Message}");
             try { File.Delete(tempPath); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }

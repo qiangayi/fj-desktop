@@ -19,27 +19,28 @@ public partial class MainWindow : Window
     // 在线方案(A): WebView2 直接加载 https://fj.need.run/，资源/图片/更新全部由真实站点提供。
     private const string SiteUrl = "https://fj.need.run/";
 
-    private readonly SettingsStore _settings = new();
+    private readonly SettingsStore _settings;
     private NativeBridge? _bridge;
     private WindowInfo? _pendingWindow;
     private bool _refreshingWindowList;
     private bool _closingWidgets;
     private bool _widgetsClosed;
 
-    public MainWindow()
+    public MainWindow() : this(new SettingsStore()) { }
+
+    internal MainWindow(SettingsStore settings)
     {
+        _settings = settings;
         InitializeComponent();
         // 打开即自动扫描窗口，用户不用先点按钮。
         RefreshWindowList(openDropDown: false);
     }
 
     // 只配置本程序的 WebView2，不影响系统浏览器、WGC 和 DirectML。
-    internal static bool UseWebViewGpu =>
-        Environment.GetEnvironmentVariable("MAPLELOG_WEBVIEW2_GPU") == "1";
-
-    internal static Task<CoreWebView2Environment> CreateWebViewEnvironmentAsync(string directory)
+    internal static Task<CoreWebView2Environment> CreateWebViewEnvironmentAsync(
+        string directory, DesktopOptions preferences)
     {
-        var options = UseWebViewGpu ? null : new CoreWebView2EnvironmentOptions
+        var options = preferences.WebViewGpu ? null : new CoreWebView2EnvironmentOptions
         {
             AdditionalBrowserArguments = "--disable-gpu"
         };
@@ -53,7 +54,7 @@ public partial class MainWindow : Window
             var userDataFolder = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "MapleLog.Desktop", "WebView2");
-            var env = await CreateWebViewEnvironmentAsync(userDataFolder);
+            var env = await CreateWebViewEnvironmentAsync(userDataFolder, _settings.ActiveOptions);
             await WebView.EnsureCoreWebView2Async(env);
         }
         catch (Exception ex)
@@ -74,7 +75,7 @@ public partial class MainWindow : Window
 
         var core = WebView.CoreWebView2!;
         _bridge = new NativeBridge(core, _settings, this);
-        BridgeLog.Write(UseWebViewGpu ? "WebView2 使用默认渲染" : "WebView2 已请求软件渲染");
+        BridgeLog.Write(_settings.ActiveOptions.WebViewGpu ? "WebView2 使用默认渲染" : "WebView2 已请求软件渲染");
 
         // 必须 await 完成再 Navigate，确保脚本在文档创建时注入；
         // 用 await 而非 .GetAwaiter().GetResult()，避免在 UI 线程上死锁。
@@ -92,6 +93,13 @@ public partial class MainWindow : Window
     }
 
     private void RefreshBtn_Click(object sender, RoutedEventArgs e) => RefreshWindowList(openDropDown: true);
+
+    private void SettingsBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SettingsWindow(_settings) { Owner = this };
+        if (dialog.ShowDialog() == true)
+            StatusText.Text = "桌面设置已保存，重启程序后生效。";
+    }
 
     private void WindowCombo_DropDownOpened(object? sender, EventArgs e)
     {

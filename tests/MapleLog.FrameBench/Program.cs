@@ -34,7 +34,12 @@ internal static class Program
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Startup += async (_, _) =>
         {
-            try { await Run(count, args); app.Shutdown(0); }
+            try
+            {
+                if (args.Contains("--settings")) SettingsChecks.Run(args);
+                else await Run(count, args);
+                app.Shutdown(0);
+            }
             catch (Exception ex) { Console.Error.WriteLine(ex); app.Shutdown(1); }
         };
         return app.Run();
@@ -105,7 +110,8 @@ internal static class Program
             var settings = new SettingsStore(Path.Combine(dir.FullName, "settings.json"));
             settings.SetSelected(WindowEnumerator.ListVisibleWindows().Single(w =>
                 w.Handle == source));
-            var env = await MapleLog.Desktop.MainWindow.CreateWebViewEnvironmentAsync(Path.Combine(dir.FullName, "profile"));
+            var env = await MapleLog.Desktop.MainWindow.CreateWebViewEnvironmentAsync(
+                Path.Combine(dir.FullName, "profile"), settings.ActiveOptions);
             env.BrowserProcessExited += (_, _) => exited.TrySetResult();
             await web.EnsureCoreWebView2Async(env);
             var core = web.CoreWebView2;
